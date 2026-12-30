@@ -1,0 +1,58 @@
+# iOS services that `sim boot` turns off when the config says ios_disabled_services=on,
+# one launchd label per line.
+# They save about 1 GB of the 2.3 GB a fresh boot takes.
+# `sim boot --restart --all-services` boots once with all of them on.
+#
+# Before you add one: some break the device. Never assistantd (Spotlight leaks), gamed
+# (slow test launches), nanoregistryd (simctl hangs), sleepd, routined, biomed,
+# mobiletimerd, donotdisturbd, dmd or profiled. Keep chronod,
+# liveactivitiesd and linkd (Live Activities), sharingd (share sheet), searchd (file
+# picker), cloudd and bird (iCloud backup), and swcd.
+
+# Lock Screen gallery: 17 processes. The current wallpaper still shows.
+com.apple.PosterBoard
+
+# Siri and Apple Intelligence
+com.apple.generativeexperiencesd
+com.apple.intelligenceflowd
+com.apple.mediaanalysisd
+com.apple.modelcatalogd
+com.apple.modelmanagerd
+com.apple.parsecd
+com.apple.siri.context.service
+com.apple.siriactionsd
+com.apple.siriinferenced
+com.apple.sirittsd
+com.apple.suggestd
+
+# App Store, Wallet and ads
+com.apple.amsaccountsd
+com.apple.amsengagementd
+com.apple.ap.promotedcontentd
+com.apple.appstored
+com.apple.financed
+com.apple.itunescloudd
+com.apple.itunesstored
+com.apple.passd
+com.apple.storekitd
+
+# Accounts, mail, calendar, reminders, calls and push
+com.apple.apsd
+com.apple.calaccessd
+com.apple.dataaccess.dataaccessd
+com.apple.email.maild
+com.apple.icloudmailagent
+com.apple.identityservicesd
+com.apple.rapportd
+com.apple.remindd
+com.apple.telephonyutilities.callservicesd
+
+# Health, Home, News, Weather, Maps snapshots, Screen Time, accessibility downloads
+com.apple.MapKit.SnapshotService
+com.apple.ScreenTimeAgent
+com.apple.ScreenTimeSettingsAgent
+com.apple.accessibility.axassetsd
+com.apple.healthd
+com.apple.homed
+com.apple.newsd
+com.apple.weatherd

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs `sim idle-shutdown` every 10 minutes. It shuts the shared device down after 30 idle
+  minutes and prunes its wallpaper snapshot cache. Assumes ~/bin/sim links to bin/sim.
+  Copy to ~/Library/LaunchAgents/, change the Label if you like, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/sim-idle.plist
+  The log is ~/Library/Logs/device-tools/idle.log.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.device-tools.sim-idle</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>h="$HOME/.local/state/sim/holders/idle-shutdown"; log="$HOME/Library/Logs/device-tools"; mkdir -p "$h" "$log"; { date '+%F %T'; PATH="/opt/homebrew/bin:$PATH" SIM_HOLDER="$h" "$HOME/bin/sim" idle-shutdown; } >> "$log/idle.log" 2>&amp;1</string>
+    </array>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StartInterval</key>
+    <integer>600</integer>
+</dict>
+</plist>

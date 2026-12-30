@@ -1,0 +1,1909 @@
+#!/usr/bin/env bash
+#
+# One iOS Simulator shared by every project and agent session on a Mac. Every call goes
+# through here: it takes the lock, keeps the lease between calls, retires a stale
+# idb_companion after an Xcode update, exports the login PATH, and logs the call.
+# `sim` with no arguments prints the commands. See README.md.
+set -euo pipefail
+# A set CDPATH makes `cd` print the folder, which would land in the paths below.
+unset CDPATH
+
+# ~/bin/sim is a link into the repo, so follow it to find ios/scripts.
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+done
+SCRIPTS_DIR="$(cd -P "$(dirname "$src")/../ios/scripts" && pwd)"
+
+# Not sourced from a profile: non-interactive shells skip it, so idb (pipx/pyenv) and
+# idb_companion (Homebrew) look missing. SIM_PATH_PREFIX replaces it in tests.
+PATH_PREFIX="${SIM_PATH_PREFIX:-$HOME/.local/bin:$HOME/.pyenv/shims:/opt/homebrew/bin}"
+login_path() { export PATH="$PATH_PREFIX:$PATH"; }
+
+# This Mac's settings: key=value lines in ~/.config/device-tools/config, or the file in
+# SIM_CONFIG. Read line by line and never run. Everything works without the file. An
+# environment variable wins over it. README.md lists the keys.
+CONFIG="${SIM_CONFIG:-$HOME/.config/device-tools/config}"
+CONFIG_DEVICE="" CONFIG_STATE_DIR="" CONFIG_STATE_NAME="" CONFIG_LOG="" CONFIG_SERVICES="" CONFIG_TESTS_REASON=""
+CONFIG_ERROR=""
+read_config() {
+  local line k v dir
+  dir=$(dirname "$CONFIG")
+  # Going on without a config that is there could use another lock than every other caller.
+  # So a dangling link, a folder that cannot be searched and a line that is not understood
+  # are all errors.
+  if [ -d "$dir" ] && [ ! -x "$dir" ]; then CONFIG_ERROR="cannot read the config: $CONFIG"; return 0; fi
+  [ -e "$CONFIG" ] || [ -L "$CONFIG" ] || [ -n "${SIM_CONFIG:-}" ] || return 0
+  [ -f "$CONFIG" ] && [ -r "$CONFIG" ] || { CONFIG_ERROR="cannot read the config: $CONFIG"; return 0; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in '' | '#'*) continue ;; esac
+    k=${line%%=*} v=${line#*=}
+    case "$v" in "~/"*) v="$HOME/${v#"~/"}" ;; esac
+    case "$line" in
+      ios_device=*) CONFIG_DEVICE=$v ;;
+      ios_state_dir=*) CONFIG_STATE_DIR=$v ;;
+      ios_state_name=*) CONFIG_STATE_NAME=$v ;;
+      ios_usage_log=*) CONFIG_LOG=$v ;;
+      ios_disabled_services=*) CONFIG_SERVICES=$v ;;
+      ios_tests_reason=*) CONFIG_TESTS_REASON=$v ;;
+      android_*=*) ;;
+      *) CONFIG_ERROR="unknown key in $CONFIG: $k" ;;
+    esac
+  done < "$CONFIG"
+  case "$CONFIG_LOG" in '' | /*) ;; *) CONFIG_ERROR="ios_usage_log is not an absolute path: $CONFIG_LOG" ;; esac
+  case "$CONFIG_STATE_NAME" in *[!A-Za-z0-9._-]* | .*) CONFIG_ERROR="ios_state_name is not a plain name: $CONFIG_STATE_NAME" ;; esac
+  case "$CONFIG_STATE_DIR" in
+    '') ;;
+    /*) [ -d "$CONFIG_STATE_DIR" ] || CONFIG_ERROR="ios_state_dir is not a folder: $CONFIG_STATE_DIR" ;;
+    *) CONFIG_ERROR="ios_state_dir is not an absolute path: $CONFIG_STATE_DIR" ;;
+  esac
+}
+read_config
+
+# Every caller on this Mac must agree on these names, or they stop refusing each other.
+# SIM_STATE_DIR moves all of them, and the log, for tests. JV_SIM_STATE_DIR is its older
+# name, which some callers still set: ignoring it would aim their tests at the real lock.
+STATE_DIR="${SIM_STATE_DIR:-${JV_SIM_STATE_DIR:-}}"
+DEFAULT_STATE_DIR="$HOME/.local/state/device-tools"
+REAL_STATE_DIR="${CONFIG_STATE_DIR:-$DEFAULT_STATE_DIR}"
+STATE_NAME="${CONFIG_STATE_NAME:-ios-sim}"
+# macOS has no flock; mkdir is atomic on every filesystem that matters.
+LOCKDIR="${STATE_DIR:-$REAL_STATE_DIR}/$STATE_NAME.lock"
+LEASE="${STATE_DIR:-$REAL_STATE_DIR}/$STATE_NAME.lease"
+QUEUE="${STATE_DIR:-$REAL_STATE_DIR}/$STATE_NAME.queue"
+# When a holder was last told of the line: "<epoch seconds> <holder>".
+TOLD="${STATE_DIR:-$REAL_STATE_DIR}/sim-waiting.told"
+# A lease that ended with Safari maybe left up (see stop_safari).
+SAFARI_PENDING="${STATE_DIR:-$REAL_STATE_DIR}/sim-safari.pending"
+COMPANION_STAMP="${STATE_DIR:-$REAL_STATE_DIR}/.idb-companion-xcode-stamp"
+if [ -n "$STATE_DIR" ]; then
+  USAGE_LOG="$STATE_DIR/sim-usage.tsv"
+  IDB_TMP="$STATE_DIR/idb"
+else
+  USAGE_LOG="${CONFIG_LOG:-$HOME/Library/Logs/device-tools/sim-usage.tsv}"
+  # idb picks this path itself.
+  IDB_TMP=/tmp/idb
+fi
+# Where CoreSimulator keeps each device's data, for idle-shutdown's poster-cache prune. The
+# tests move it, and only together with a state folder, so a stray variable cannot aim a
+# delete.
+DEVICES_DIR="$HOME/Library/Developer/CoreSimulator/Devices"
+# The poster store may hold this much after a prune before idle-shutdown warns.
+POSTER_WARN_KB=$((1024 * 1024))
+# Where a device reads its disabled services as it boots (see write_overrides).
+OVERRIDES_DIR=/private/var/tmp
+# The list of iOS services `boot` turns off: ios_disabled_services=on is the one here, or
+# it names another file. Empty, the default, leaves them all on.
+case "$CONFIG_SERVICES" in
+  '' | off) DISABLED_SERVICES="" ;;
+  on) DISABLED_SERVICES="$SCRIPTS_DIR/../disabled-services" ;;
+  *) DISABLED_SERVICES=$CONFIG_SERVICES
+    [ -f "$DISABLED_SERVICES" ] || CONFIG_ERROR="ios_disabled_services is not on, off or a file: $CONFIG_SERVICES" ;;
+esac
+if [ -n "$STATE_DIR" ]; then
+  DEVICES_DIR="${SIM_DEVICES_DIR:-$DEVICES_DIR}"
+  OVERRIDES_DIR="$STATE_DIR"
+  POSTER_WARN_KB="${SIM_POSTER_WARN_KB:-$POSTER_WARN_KB}"
+fi
+AUTO_LEASE_SECONDS=600
+MAX_CLAIM_MINUTES=180
+# While another holder waits, a lease this old gets a last few minutes and then goes to the
+# first in line (hand_over). Not with `claim --keep`, nor during a project's app tests,
+# which hold the device through one xcodebuild and take these words as their reason.
+HANDOVER_SECONDS=900
+HANDOVER_WARNING=180
+if [ -n "$STATE_DIR" ]; then
+  HANDOVER_SECONDS="${SIM_HANDOVER_SECONDS:-$HANDOVER_SECONDS}"
+  HANDOVER_WARNING="${SIM_HANDOVER_WARNING:-$HANDOVER_WARNING}"
+fi
+APP_TESTS_REASON="${CONFIG_TESTS_REASON:-app tests}"
+# hand_over sets it for its one lease_write, for another holder's lease.
+LEASE_TREE=""
+# A holder is told of the line once in this many seconds, and on every call once its last
+# minutes run. On every call from the start, sessions filtered the line out of their output.
+TELL_EVERY=60
+# How often a call tries a busy lock, 0.2 s apart: about 5 s.
+LOCK_TRIES=25
+# A waiter refreshes its ticket each second. One older than this many seconds is skipped.
+TICKET_STALE=15
+# Seconds before `claim --wait` gives up.
+WAIT_LIMIT=7200
+# Seconds a waiter whose turn it is tries a busy lock. No call should hold it this long
+# (a boot takes up to 180 s), so the lock is stale, and only a person may remove it.
+WAIT_LOCK_LIMIT=300
+# Seconds each simctl call may take when a lease ends and Safari is stopped. `release`
+# never waits for the lock, and its hooks have a few seconds, so it must not wait long
+# for CoreSimulator either.
+SAFARI_STOP_SECONDS=3
+
+# The holder: a directory, and the lease lives only while it exists.
+HOLDER_ERROR=""
+if [ -n "${SIM_HOLDER:-}" ]; then
+  if [ -d "$SIM_HOLDER" ]; then
+    HOLDER=$(cd -P "$SIM_HOLDER" && pwd)
+  else
+    HOLDER=$SIM_HOLDER
+    HOLDER_ERROR="SIM_HOLDER is not a directory: $SIM_HOLDER"
+  fi
+elif top=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ]; then
+  HOLDER=$(cd -P "$top" && pwd)
+else
+  HOLDER=$(pwd -P)
+fi
+
+# A project's own scripts, which `run` looks in before ios/scripts (a project's own wrapper
+# may pass its folder).
+PROJECT_SCRIPTS=""
+if [ -n "${SIM_PROJECT_SCRIPTS:-}" ]; then
+  if [ -d "$SIM_PROJECT_SCRIPTS" ]; then
+    PROJECT_SCRIPTS=$(cd -P "$SIM_PROJECT_SCRIPTS" && pwd)
+  else
+    HOLDER_ERROR="SIM_PROJECT_SCRIPTS is not a directory: $SIM_PROJECT_SCRIPTS"
+  fi
+fi
+
+# --- Usage log ---------------------------------------------------------------------
+# One tab-separated line per call: time, epoch seconds, holder, session, command,
+# script, exit status, milliseconds, outcome, arguments, reason, blocker, lease, boot,
+# memory free. The outcome is ok, fail, timeout, lock-busy, lease-refused, kept, usage or
+# expired. README.md says what the arguments field keeps out.
+# idle-shutdown and stats, here and in older copies, read fields by
+# position, so a new field goes at the end. README.md has the format.
+
+now_ms() {
+  /usr/bin/perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000' 2>/dev/null \
+    || echo "$(($(date +%s) * 1000))"
+}
+
+USAGE_CMD="${1:-}"
+USAGE_SCRIPT="-"
+USAGE_ARGS=""
+USAGE_OUTCOME=""
+USAGE_REASON=""
+USAGE_START=$(now_ms)
+# Fields 12 to 15. Set by the call; "-" when empty.
+USAGE_BLOCKER=""
+USAGE_LEASE=""
+USAGE_BOOT=""
+USAGE_MEM=""
+HAVE_LOCK=0
+# Set while `install`, `openurl` or `claim --wait` holds a lease it wrote itself; a failed
+# call gives it back.
+AUTO_LEASE=0
+# Set when lock_device let this call in on a lease its holder already had.
+HAD_LEASE=0
+# This waiter's file in the queue.
+TICKET=""
+
+# One field: tabs and line breaks to spaces, at most $2 characters, "-" when empty.
+log_field() {
+  local v
+  v=$(printf '%s' "$1" | tr '\t\n\r' '   ' | cut -c"1-$2")
+  printf '%s' "${v:--}"
+}
+
+# log_line HOLDER SESSION COMMAND SCRIPT STATUS MS OUTCOME ARGS REASON BLOCKER LEASE BOOT MEM
+log_line() {
+  mkdir -p "$(dirname "$USAGE_LOG")" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$(date +%s)" "$1" "${2:--}" "${3:--}" "${4:--}" "$5" "$6" \
+    "$7" "$(printf '%s' "$8" | tr '\t\n\r' '   ' | cut -c1-300)" "$(log_field "$9" 60)" \
+    "$(log_field "${10}" 100)" "$(log_field "${11}" 40)" "$(log_field "${12}" 10)" \
+    "$(log_field "${13}" 5)" >> "$USAGE_LOG" 2>/dev/null || true
+}
+
+log_usage() {
+  local status=$1 outcome=$USAGE_OUTCOME
+  if [ -z "$outcome" ]; then
+    case "$status" in
+      0) outcome=ok ;;
+      124 | 137) outcome=timeout ;;
+      *) outcome=fail ;;
+    esac
+  fi
+  if [ -z "$USAGE_REASON" ]; then
+    case "$outcome" in
+      ok | kept) USAGE_REASON=- ;;
+      fail) USAGE_REASON="exit-$status" ;;
+      *) USAGE_REASON=$outcome ;;
+    esac
+  fi
+  log_line "$(basename "$HOLDER")" "${CLAUDE_CODE_SESSION_ID:--}" "${USAGE_CMD:--}" \
+    "$USAGE_SCRIPT" "$status" "$(($(now_ms) - USAGE_START))" "$outcome" "$USAGE_ARGS" \
+    "$USAGE_REASON" "$USAGE_BLOCKER" "$USAGE_LEASE" "$USAGE_BOOT" "$USAGE_MEM"
+}
+
+on_exit() {
+  local status=$?
+  # After a write to a closed pipe, bash 3.2 keeps the unwritten text and hands it to
+  # the next command substitution. Send it to /dev/null before anything reads one.
+  exec >/dev/null 2>&1
+  echo
+  # A failed call keeps no lease it took, so it logs none.
+  [ "$AUTO_LEASE" -eq 0 ] || [ "$status" -eq 0 ] || USAGE_LEASE=""
+  # Log before the lock goes: idle-shutdown takes the lock and then reads the log, so a
+  # call that has finished must already be in it.
+  log_usage "$status"
+  # The lock is still held here.
+  [ "$AUTO_LEASE" -eq 0 ] || [ "$status" -eq 0 ] || rm -f "$LEASE" >/dev/null 2>&1 || true
+  [ -z "$TICKET" ] || rm -f "$TICKET" || true
+  [ "$HAVE_LOCK" -eq 0 ] || rm -rf "$LOCKDIR" >/dev/null 2>&1 || true
+}
+trap on_exit EXIT
+# A caller that pipes into `head` closes the pipe early. Ignore the signal, so the
+# failed write ends the call through on_exit and the call is still logged.
+trap '' PIPE
+
+usage_error() {
+  USAGE_OUTCOME=usage
+  echo "$1" >&2
+  exit 2
+}
+
+[ -z "$HOLDER_ERROR" ] || usage_error "ERROR: $HOLDER_ERROR"
+[ -z "$CONFIG_ERROR" ] || usage_error "ERROR: $CONFIG_ERROR"
+
+# The default state folder is made 0700 on first use (two first calls at once both pass),
+# then refused unless it is a real folder this user owns, and tightened back to 0700: in a
+# shared one, another account could plant files or lock this one out. A folder that a test
+# or the config names is used as it is.
+init_state() {
+  [ -z "$STATE_DIR" ] && [ "$REAL_STATE_DIR" = "$DEFAULT_STATE_DIR" ] || return 0
+  if [ ! -e "$DEFAULT_STATE_DIR" ] && [ ! -L "$DEFAULT_STATE_DIR" ]; then
+    mkdir -p "$(dirname "$DEFAULT_STATE_DIR")" 2>/dev/null || true
+    ( umask 077 && mkdir "$DEFAULT_STATE_DIR" ) 2>/dev/null || true
+  fi
+  if [ -L "$DEFAULT_STATE_DIR" ] || [ ! -d "$DEFAULT_STATE_DIR" ] || [ ! -O "$DEFAULT_STATE_DIR" ]; then
+    echo "ERROR: the state folder is not a folder of yours: $DEFAULT_STATE_DIR" >&2
+    echo "It must be a real folder (not a link) that this user owns. Move it aside, and" >&2
+    echo "sim makes a new one." >&2
+    exit 1
+  fi
+  [ "$(/usr/bin/stat -f %Lp "$DEFAULT_STATE_DIR")" = 700 ] || chmod 700 "$DEFAULT_STATE_DIR" || {
+    echo "ERROR: cannot make the state folder private (chmod 700): $DEFAULT_STATE_DIR" >&2
+    exit 1
+  }
+}
+init_state
+
+# --- Lock: one call at a time --------------------------------------------------------
+
+try_lock() {
+  mkdir "$LOCKDIR" 2>/dev/null || return 1
+  HAVE_LOCK=1
+  echo "${USER}@$(hostname -s) pid=$$ tree=$(basename "$HOLDER")" > "$LOCKDIR/owner" || true
+}
+
+# The lock owner's holder, for the log: everything after "tree=" (a script
+# that takes the lock itself may write more than a folder there), else the third word ("idle-shutdown").
+owner_name() {
+  local tree
+  tree=$(sed -n 's/.* tree=//p' <<<"$1")
+  [ -n "$tree" ] || tree=$(awk '{ print $3 }' <<<"$1")
+  echo "${tree:-unknown}"
+}
+
+lock_busy() {
+  local owner
+  owner=$(cat "$LOCKDIR/owner" 2>/dev/null || echo "unknown")
+  USAGE_OUTCOME=lock-busy
+  USAGE_BLOCKER=$(owner_name "$owner")
+  echo "ERROR: the simulator is running another call (holder: ${owner})." >&2
+  echo "Retry in a moment. If that pid is gone, the lock is stale: ask before removing" >&2
+  echo "  ${LOCKDIR}" >&2
+  exit 1
+}
+
+# Waits about 5 s for a busy lock. --no-wait tries once.
+acquire_lock() {
+  local tries=$LOCK_TRIES
+  [ "${1:-}" != --no-wait ] || tries=1
+  until try_lock; do
+    tries=$((tries - 1))
+    [ "$tries" -gt 0 ] || lock_busy
+    sleep 0.2
+  done
+}
+
+# --- Lease: one holder across calls --------------------------------------------------
+# A file of key=value lines, written by rename while the lock is held. It is read line
+# by line and never sourced.
+
+# Sets L_TREE, L_EXPIRES, L_KIND, L_REASON, L_SESSION, L_SINCE, L_YIELD and L_KEEP, even for
+# a lease that is not live. Fails when no lease is live: none, one past its expiry, or one
+# whose holder directory is gone.
+lease_read() {
+  L_TREE="" L_EXPIRES="" L_KIND="" L_REASON="" L_SESSION="" L_SINCE="" L_YIELD="" L_KEEP=""
+  [ -f "$LEASE" ] || return 1
+  local k v
+  # 2>/dev/null: the file can go between the test and the read.
+  while IFS='=' read -r k v; do
+    case "$k" in
+      tree) L_TREE=$v ;;
+      expires) L_EXPIRES=$v ;;
+      kind) L_KIND=$v ;;
+      reason) L_REASON=$v ;;
+      session) L_SESSION=$v ;;
+      since) L_SINCE=$v ;;
+      yield) L_YIELD=$v ;;
+      keep) L_KEEP=$v ;;
+    esac
+  done 2>/dev/null < "$LEASE" || return 1
+  case "$L_YIELD" in *[!0-9]*) L_YIELD="" ;; esac
+  case "$L_EXPIRES" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$L_EXPIRES" -gt "$(date +%s)" ] || return 1
+  [ -n "$L_TREE" ] && [ -d "$L_TREE" ] || return 1
+}
+
+# lease_write EXPIRES KIND REASON [SESSION [SINCE [YIELD [KEEP]]]], for this holder. SESSION
+# is the Claude session that owns the lease; it defaults to the caller's. SINCE is when the lease began,
+# in epoch seconds: now when it is not passed, and left out when it is passed empty (a
+# lease an older copy wrote has none). YIELD is when the lease must end because others wait
+# (hand_over), and KEEP is 1 for `claim --keep`; each line is left out when empty. Old
+# copies ignore these three lines, and drop them when they renew a lease.
+lease_write() {
+  local tmp="$LEASE.$$" since tree="${LEASE_TREE:-$HOLDER}"
+  if [ $# -ge 5 ]; then since=$5; else since=$(date +%s); fi
+  {
+    printf 'tree=%s\nexpires=%s\nkind=%s\nreason=%s\nsession=%s\n' \
+      "$tree" "$1" "$2" "$(printf '%s' "$3" | tr '\n' ' ')" \
+      "${4:-${CLAUDE_CODE_SESSION_ID:--}}"
+    [ -z "$since" ] || printf 'since=%s\n' "$since"
+    [ -z "${6:-}" ] || printf 'yield=%s\n' "$6"
+    [ -z "${7:-}" ] || printf 'keep=%s\n' "$7"
+  } > "$tmp"
+  mv -f "$tmp" "$LEASE"
+}
+
+# How long the last lease read was held, for the log: "held:<seconds>", up to its expiry
+# or now, whichever is first, or "held:?" when it has no start.
+lease_held() {
+  local end now
+  now=$(date +%s)
+  end=$now
+  case "$L_EXPIRES" in '' | *[!0-9]*) ;; *) [ "$L_EXPIRES" -ge "$now" ] || end=$L_EXPIRES ;; esac
+  case "$L_SINCE" in
+    '' | *[!0-9]*) echo "held:?" ;;
+    *) [ "$end" -ge "$L_SINCE" ] && echo "held:$((end - L_SINCE))" || echo "held:?" ;;
+  esac
+}
+
+# With the lock held: a lease file that is no longer live (past its expiry, or its holder
+# folder gone) gets one line of its own in the log, command lease-expired, and is removed,
+# so it is logged once. A malformed one is left alone, as before. An older copy that writes
+# over an expired lease first leaves no such line.
+# Safari stops too, as at a release (see stop_safari), unless this call is the lease's own
+# holder's: it may still be checking its page. Then the stop waits in $SAFARI_PENDING for
+# that holder's `release` or another holder's call (stop_pending_safari).
+note_expired() {
+  [ -f "$LEASE" ] || return 0
+  ! lease_read || return 0
+  case "$L_EXPIRES" in '' | *[!0-9]*) return 0 ;; esac
+  [ -n "$L_TREE" ] || return 0
+  log_line "$(basename "$L_TREE")" "${L_SESSION:--}" lease-expired - 0 0 expired \
+    "expires=$L_EXPIRES kind=${L_KIND:--}${L_YIELD:+ yield=$L_YIELD} reason=$L_REASON" expired "" "$(lease_held)" "" ""
+  rm -f "$LEASE"
+  if [ "$L_TREE" = "$HOLDER" ]; then safari_pending "${L_SESSION:--}"; else stop_safari; fi
+}
+
+# safari_pending SESSION, with the lock held: this holder's lease ended without a Safari
+# stop. A file of tree= and session= lines, written by rename and never sourced.
+safari_pending() {
+  local tmp="$SAFARI_PENDING.$$"
+  printf 'tree=%s\nsession=%s\n' "$HOLDER" "$1" > "$tmp" 2>/dev/null &&
+    mv -f "$tmp" "$SAFARI_PENDING" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
+# stop_pending_safari [own | SESSION], with the lock held and note_expired run: stops
+# Safari when a stop is pending and no lease is live. A call from the holder whose lease
+# left it skips it, as note_expired does, unless it passes own (its `release`) or the
+# session that took that lease (its `release-session`). A lease taken since keeps it
+# pending until that lease ends too.
+stop_pending_safari() {
+  [ -f "$SAFARI_PENDING" ] || return 0
+  ! lease_read || return 0
+  local k v tree="" session=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      tree) tree=$v ;;
+      session) session=$v ;;
+    esac
+  done 2>/dev/null < "$SAFARI_PENDING" || true
+  if [ "$tree" = "$HOLDER" ]; then
+    case "${1:-}" in
+      "") return 0 ;;
+      own) ;;
+      *) [ "$session" = "$1" ] || return 0 ;;
+    esac
+  fi
+  stop_safari
+}
+
+# Epoch seconds, so no time zone or midnight changes it. Only this line shows local time.
+lease_describe() {
+  local left=$(((L_EXPIRES - $(date +%s) + 59) / 60)) at
+  at=$(/bin/date -r "$L_EXPIRES" '+%H:%M:%S %Z' 2>/dev/null || echo "epoch $L_EXPIRES")
+  echo "$L_TREE (${L_REASON:-no reason given}), until $at, $left min left"
+}
+
+lease_refuse() {
+  USAGE_OUTCOME=lease-refused
+  USAGE_BLOCKER=$(basename "$L_TREE")
+  # One Claude session that works in two checkouts holds the lease from one and is refused
+  # in the other, and a retry never ends. It stays a refusal: one session's
+  # parallel workers in separate worktrees must be kept apart. The reason field tells
+  # these apart in the log; the outcome stays lease-refused for older readers.
+  local session=${CLAUDE_CODE_SESSION_ID:-}
+  if [ -n "$session" ] && [ "$session" != - ] && [ "${L_SESSION:-}" = "$session" ]; then
+    USAGE_REASON=same-session
+    {
+      echo "ERROR: this Claude session already holds the simulator, from another folder:"
+      echo "  $(lease_describe)"
+      echo "Run the call from that folder, or with SIM_HOLDER set to it, or release it there"
+      echo "first (SIM_HOLDER=$L_TREE sim release). Waiting or retrying from here will not"
+      echo "help, unless a parallel worker of this session holds it for its own check: then"
+      echo "wait in line with sim claim --wait <minutes> \"<reason>\"."
+    } >&2
+    exit 3
+  fi
+  {
+    echo "ERROR: another worktree holds the simulator:"
+    echo "  $(lease_describe)"
+    echo "Do not remove the lease, and do not retry in a loop. Wait in line with:"
+    echo "  sim claim --wait <minutes> \"<reason>\""
+    echo "If you held it until now: after $((HANDOVER_SECONDS / 60)) min it goes to the next in line. Stop your"
+    echo "script here, because raw simctl calls would now change the other holder's device."
+  } >&2
+  exit 3
+}
+
+# --- Queue: who gets the device next ---------------------------------------------------
+# A folder with one ticket per `claim --wait`, named <arrival, epoch ms>-<pid> so that the
+# names sort in arrival order. A ticket has tree, session, minutes and reason lines, is
+# written by rename, and is never sourced. Its waiter writes it again each second, so one
+# with an old modification time belongs to a waiter that was killed or stopped. It is
+# skipped, not removed: a waiter that comes back still has its place.
+
+# Puts the live tickets in Q_TICKET, Q_TREE, Q_MINUTES, Q_REASON and Q_SINCE (epoch
+# seconds), first come first, and their number in Q_COUNT.
+queue_read() {
+  Q_COUNT=0 Q_TICKET=() Q_TREE=() Q_MINUTES=() Q_REASON=() Q_SINCE=()
+  local files=("$QUEUE"/*) now mtime file k v tree minutes reason
+  # An unmatched glob stays as it is. Not -e: the first ticket may go at this moment, and
+  # the rest of the line must still count.
+  [ "${files[0]}" != "$QUEUE/*" ] || return 0
+  now=$(date +%s)
+  while read -r mtime file; do
+    [ $((now - mtime)) -lt "$TICKET_STALE" ] || continue
+    tree="" minutes="" reason=""
+    while IFS='=' read -r k v; do
+      case "$k" in
+        tree) tree=$v ;;
+        minutes) minutes=$v ;;
+        reason) reason=$v ;;
+      esac
+    done 2>/dev/null < "$file" || continue
+    [ -n "$tree" ] && [ -d "$tree" ] || continue
+    v=${file##*/}
+    v=${v%%-*}
+    case "$v" in '' | *[!0-9]*) continue ;; esac
+    Q_TICKET[Q_COUNT]=$file Q_TREE[Q_COUNT]=$tree Q_MINUTES[Q_COUNT]=$minutes
+    Q_REASON[Q_COUNT]=$reason Q_SINCE[Q_COUNT]=$((v / 1000))
+    Q_COUNT=$((Q_COUNT + 1))
+  done < <(/usr/bin/stat -f '%m %N' "${files[@]}" 2>/dev/null)
+}
+
+# Minutes since epoch second $1, rounded up as lease_describe does.
+minutes_since() { echo $((($(date +%s) - $1 + 59) / 60)); }
+
+# The ticket at index $1 of the last queue_read.
+queue_describe() {
+  echo "${Q_TREE[$1]} (${Q_REASON[$1]}), for ${Q_MINUTES[$1]} min, waiting $(minutes_since "${Q_SINCE[$1]}") min"
+}
+
+queue_refuse() {
+  USAGE_OUTCOME=lease-refused
+  USAGE_BLOCKER=$(basename "${Q_TREE[0]}")
+  {
+    echo "ERROR: the simulator is free, but another worktree is next in line:"
+    echo "  $(queue_describe 0)"
+    echo "Do not retry in a loop. Join the line with:"
+    echo "  sim claim --wait <minutes> \"<reason>\""
+  } >&2
+  exit 3
+}
+
+# Puts the number of tickets from holders other than $1 in W_COUNT, and when the first of
+# them came in W_FIRST (epoch seconds).
+others_waiting() {
+  local i
+  W_COUNT=0 W_FIRST=""
+  queue_read
+  for ((i = 0; i < Q_COUNT; i++)); do
+    [ "${Q_TREE[i]}" != "$1" ] || continue
+    W_COUNT=$((W_COUNT + 1))
+    [ -n "$W_FIRST" ] || W_FIRST=${Q_SINCE[i]}
+  done
+}
+
+# Whether the last lease read goes to the first in line after HANDOVER_SECONDS.
+hands_over() { [ -z "$L_KEEP" ] && [ "$L_REASON" != "$APP_TESTS_REASON" ]; }
+
+# When the last lease read ends if others go on waiting, epoch seconds, in H_AT. $1 stands
+# in for a start that an older copy left out. An auto lease can end before, unrenewed.
+handover_at() {
+  local now
+  now=$(date +%s)
+  H_AT=$L_EXPIRES
+  hands_over || return 0
+  if [ -n "$L_YIELD" ]; then
+    H_AT=$L_YIELD
+  else
+    H_AT=$((${L_SINCE:-$1} + HANDOVER_SECONDS))
+    [ "$H_AT" -ge "$now" ] || H_AT=$now
+    H_AT=$((H_AT + HANDOVER_WARNING))
+  fi
+  [ "$L_KIND" != claim ] || [ "$H_AT" -le "$L_EXPIRES" ] || H_AT=$L_EXPIRES
+}
+
+# Tells a holder that others wait, on stderr: once in TELL_EVERY seconds, and on every call
+# once its last minutes run. A failed write ends the call, as every other one does: see
+# on_exit for what the unwritten text would do to the next command substitution.
+tell_waiting() {
+  local now told="" at=0 more="" left
+  others_waiting "$HOLDER"
+  [ "$W_COUNT" -gt 0 ] && lease_read || return 0
+  now=$(date +%s)
+  handover_at "$W_FIRST"
+  # The second line does without the word "waiting", which sessions filter out.
+  if hands_over; then
+    left=$((H_AT - now))
+    [ "$left" -ge 0 ] || left=0
+    if [ -n "$L_YIELD" ]; then
+      more="The simulator goes to the next in line in $left s. Finish this step and release, then join the line again."
+    else
+      more="Release before you edit or rebuild. The next in line gets the simulator in $(((left + 59) / 60)) min at the latest."
+    fi
+  fi
+  if [ -z "$L_YIELD" ] || ! hands_over; then
+    { read -r at told < "$TOLD"; } 2>/dev/null || true
+    case "$at" in '' | *[!0-9]*) at=0 ;; esac
+    [ "$told" != "$HOLDER" ] || [ $((now - at)) -ge "$TELL_EVERY" ] || return 0
+    echo "$now $HOLDER" 2>/dev/null > "$TOLD" || true
+  fi
+  echo "$W_COUNT waiting, longest $(minutes_since "$W_FIRST") min. Release when done." >&2 || exit 1
+  [ -z "$more" ] || echo "$more" >&2 || exit 1
+}
+
+# Exits 3 when the device is another holder's: by its lease or, with no lease live, by its
+# place at the head of the line. Returns 0 when this holder has the lease and 1 when the
+# device is free for it.
+check_turn() {
+  if lease_read; then
+    [ "$L_TREE" = "$HOLDER" ] || lease_refuse
+    return 0
+  fi
+  queue_read
+  [ "$Q_COUNT" -eq 0 ] || [ "${Q_TREE[0]}" = "$HOLDER" ] || queue_refuse
+  return 1
+}
+
+# Before anything touches the device: takes the lock, unless the device is another
+# holder's. That is checked before the lock too, so a refused call neither waits for the
+# holder's call nor gets in its way. This holder's lease is kept alive by each of its
+# calls, up to its yield, and keeps the session that took it.
+lock_device() {
+  check_turn || true
+  acquire_lock
+  note_expired
+  stop_pending_safari
+  check_turn || return 0
+  HAD_LEASE=1
+  local want=$(($(date +%s) + AUTO_LEASE_SECONDS))
+  drop_yield
+  ! hands_over || [ -z "$L_YIELD" ] || [ "$want" -le "$L_YIELD" ] || want=$L_YIELD
+  [ "$L_EXPIRES" -ge "$want" ] ||
+    lease_write "$want" "$L_KIND" "$L_REASON" "$L_SESSION" "$L_SINCE" "$L_YIELD" "$L_KEEP"
+  tell_waiting
+}
+
+# With the lock held and this holder's lease read: when nobody waits any more, the lease
+# need not end early.
+drop_yield() {
+  [ -n "$L_YIELD" ] || return 0
+  others_waiting "$HOLDER"
+  [ "$W_COUNT" -eq 0 ] || return 0
+  L_YIELD=""
+  lease_write "$L_EXPIRES" "$L_KIND" "$L_REASON" "$L_SESSION" "$L_SINCE" "" "$L_KEEP"
+}
+
+# For a call that takes over the device: with no lease held, it takes a 10-minute one,
+# which the call gives back if it fails. A lease already held stays. One that ran out since
+# lock_device is not taken again: it may be the next one's turn.
+take_auto_lease() {
+  [ "$HAD_LEASE" -eq 0 ] || return 0
+  AUTO_LEASE=1
+  USAGE_LEASE=auto
+  lease_write "$(($(date +%s) + AUTO_LEASE_SECONDS))" auto "$1"
+}
+
+cmd_claim() {
+  local wait=0
+  CLAIM_KEEP=""
+  while :; do
+    case "${1:-}" in
+      --wait) wait=1 USAGE_SCRIPT=--wait ;;
+      --keep) CLAIM_KEEP=1 ;;
+      *) break ;;
+    esac
+    shift
+  done
+  local minutes="${1:-}" reason="${2:-}"
+  USAGE_ARGS="$*${CLAIM_KEEP:+ --keep}"
+  case "$minutes" in '' | *[!0-9]*) minutes=0 ;; esac
+  if [ "$minutes" -lt 1 ] || [ "$minutes" -gt "$MAX_CLAIM_MINUTES" ] || [ -z "$reason" ]; then
+    usage_error "usage: sim claim [--wait] [--keep] <minutes, 1 to $MAX_CLAIM_MINUTES> \"<reason>\""
+  fi
+  if [ "$wait" -eq 1 ]; then
+    wait_claim "$minutes" "$reason"
+  else
+    check_turn || true
+    acquire_lock
+    note_expired
+    stop_pending_safari
+    check_turn || true
+    write_claim "$minutes" "$reason"
+  fi
+}
+
+# write_claim MINUTES REASON, with the lock held and the turn checked. CLAIM_KEEP=1 is
+# `--keep`: this lease does not go to the next in line early. It holds until the lease ends,
+# and comes too late once the last minutes run.
+write_claim() {
+  local want=$(($(date +%s) + $1 * 60)) verb=Claimed since yield="" keep=$CLAIM_KEEP
+  since=$(date +%s)
+  USAGE_LEASE="claim:$1"
+  # check_turn and not lease_read: a lease that ran out a moment ago may be the next one's.
+  if check_turn; then
+    if [ "$L_REASON" = "$APP_TESTS_REASON" ] && [ "$2" != "$APP_TESTS_REASON" ]; then
+      # Another reason would end their protection from hand_over, with xcodebuild running.
+      USAGE_REASON=app-tests-run
+      echo "ERROR: this folder's app tests hold the simulator. Claim it when they end." >&2
+      echo "If no app_tests.sh is running here, release first." >&2
+      exit 1
+    fi
+    drop_yield
+    # A second claim never shortens the first. `release` ends it.
+    verb=Extended
+    USAGE_LEASE="extend:$1"
+    since=$L_SINCE yield=$L_YIELD
+    [ -z "$yield" ] || keep=""
+    [ -z "$L_KEEP" ] || keep=$L_KEEP
+    [ "$L_EXPIRES" -le "$want" ] || want=$L_EXPIRES
+    if [ -n "$yield" ] && [ -z "$keep" ] && [ "$2" != "$APP_TESTS_REASON" ] && [ "$want" -gt "$yield" ]; then
+      verb="Not extended, others wait"
+      want=$yield
+    fi
+  fi
+  lease_write "$want" claim "$2" "" "$since" "$yield" "$keep"
+  lease_read
+  echo "$verb: $(lease_describe)"
+  tell_waiting
+}
+
+ticket_write() {
+  local tmp="$QUEUE/.${TICKET##*/}"
+  [ -d "$QUEUE" ] || mkdir -p "$QUEUE"
+  printf 'tree=%s\nsession=%s\nminutes=%s\nreason=%s\n' \
+    "$HOLDER" "${CLAUDE_CODE_SESSION_ID:--}" "$1" "${2//$'\n'/ }" > "$tmp"
+  mv -f "$tmp" "$TICKET"
+}
+
+# This ticket's turn: its holder has the lease already, or no lease is live and the ticket
+# is first in line.
+my_turn() {
+  if lease_read; then
+    [ "$L_TREE" = "$HOLDER" ]
+    return
+  fi
+  queue_read
+  [ "$Q_COUNT" -gt 0 ] && [ "${Q_TICKET[0]}" = "$TICKET" ]
+}
+
+# "2nd in line. Held by x, at most 30 min left."
+place_describe() {
+  local i place=1 held="Another call is running."
+  queue_read
+  for ((i = 0; i < Q_COUNT; i++)); do
+    [ "${Q_TICKET[i]}" != "$TICKET" ] || place=$((i + 1))
+  done
+  case "$place" in 1) place=1st ;; 2) place=2nd ;; 3) place=3rd ;; *) place=${place}th ;; esac
+  if lease_read; then
+    handover_at "$((USAGE_START / 1000))"
+    held="Held by $(basename "$L_TREE"), at most $(((H_AT - $(date +%s) + 59) / 60)) min left."
+  elif [ "$place" != 1st ]; then
+    held="Next is $(basename "${Q_TREE[0]}")."
+  fi
+  echo "$place in line. $held"
+}
+
+# For the first in line, once a second. When the device's holder has had it for
+# HANDOVER_SECONDS, this writes its last moment into its lease (yield=), HANDOVER_WARNING
+# from now. That holder's calls renew the lease no further, so it runs out as any lease
+# does, and never in the middle of a call. A busy lock is tried again in a second.
+hand_over() {
+  local now
+  queue_read
+  [ "$Q_COUNT" -gt 0 ] && [ "${Q_TICKET[0]}" = "$TICKET" ] || return 0
+  hand_over_due || return 0
+  try_lock || return 0
+  if hand_over_due; then
+    now=$(date +%s)
+    L_YIELD=$((now + HANDOVER_WARNING))
+    [ "$L_EXPIRES" -le "$L_YIELD" ] || L_EXPIRES=$L_YIELD
+    LEASE_TREE=$L_TREE lease_write "$L_EXPIRES" "$L_KIND" "$L_REASON" "${L_SESSION:--}" \
+      "$L_SINCE" "$L_YIELD" "$L_KEEP"
+  fi
+  rm -rf "$LOCKDIR"
+  HAVE_LOCK=0
+}
+
+hand_over_due() {
+  lease_read && [ "$L_TREE" != "$HOLDER" ] && [ -z "$L_YIELD" ] && hands_over || return 1
+  case "$L_SINCE" in *[!0-9]*) L_SINCE="" ;; esac
+  [ $(($(date +%s) - ${L_SINCE:-$((USAGE_START / 1000))})) -ge "$HANDOVER_SECONDS" ]
+}
+
+# wait_claim MINUTES REASON: joins the line and returns holding the device. It reads the
+# lease and the line each second, and takes the lock only when its turn has come, or for a
+# moment to end a long lease (hand_over), so a wait does not get in the way of the holder's
+# calls.
+wait_claim() {
+  local queued=0 busy=0 stopped=0
+  # Flags, not exits: an exit between the lock's mkdir and HAVE_LOCK=1 would leave the lock.
+  trap 'stopped=130' INT
+  trap 'stopped=143' TERM
+  trap 'stopped=129' HUP
+  TICKET="$QUEUE/$USAGE_START-$$"
+  # Tickets of killed waiters. One this old is past its own time limit.
+  find "$QUEUE" -type f -mmin "+$((WAIT_LIMIT / 60))" -delete 2>/dev/null || true
+  while :; do
+    [ "$stopped" -eq 0 ] || exit "$stopped"
+    if [ ! -d "$HOLDER" ]; then
+      echo "ERROR: gave up waiting: the holder folder was removed: $HOLDER" >&2
+      exit 1
+    fi
+    if [ $(($(date +%s) - USAGE_START / 1000)) -ge "$WAIT_LIMIT" ]; then
+      USAGE_OUTCOME=lease-refused
+      if lease_read; then
+        USAGE_BLOCKER=$(basename "$L_TREE")
+      else
+        queue_read
+        [ "$Q_COUNT" -eq 0 ] || USAGE_BLOCKER=$(basename "${Q_TREE[0]}")
+      fi
+      echo "ERROR: gave up after waiting $((WAIT_LIMIT / 60)) min for the simulator." >&2
+      exit 3
+    fi
+    ticket_write "$1" "$2"
+    if ! my_turn; then
+      busy=0
+      hand_over
+    elif ! try_lock; then
+      busy=$((busy + 1))
+      [ "$busy" -lt "$WAIT_LOCK_LIMIT" ] || lock_busy
+    elif note_expired && my_turn; then
+      # No claim for a caller that is gone: the write fails when nothing reads it. The
+      # exit must come before any command substitution (see on_exit).
+      [ "$queued" -eq 0 ] || echo "Your turn." || exit 1
+      stop_pending_safari
+      lease_read || AUTO_LEASE=1
+      write_claim "$1" "$2"
+      [ "$stopped" -eq 0 ] || exit "$stopped"
+      AUTO_LEASE=0
+      return 0
+    else
+      rm -rf "$LOCKDIR"
+      HAVE_LOCK=0
+    fi
+    if [ "$queued" -eq 0 ]; then
+      echo "Queued: $(place_describe)"
+      queued=1
+    fi
+    sleep 1
+  done
+}
+
+# No wait for a busy lock: the scripts and hooks that call it have their own retries.
+cmd_release() {
+  acquire_lock --no-wait
+  note_expired
+  if lease_read; then
+    [ "$L_TREE" = "$HOLDER" ] || lease_refuse
+    USAGE_LEASE=$(lease_held)
+    rm -f "$LEASE"
+    stop_safari
+    echo "Released."
+  else
+    rm -f "$LEASE"
+    # This holder's lease may have run out before: the release still ends its use.
+    stop_pending_safari own
+    echo "No lease to release."
+  fi
+}
+
+# For a script that claimed over a lease this holder already held (such as
+# one that runs app tests): puts that lease back, from the fields `who --raw` printed before the
+# claim. MINE is the script's own claim reason; a lease with another reason was taken
+# since, and is kept. A claim gets its old expiry back, so one that ran out meanwhile ends
+# here. An auto lease gets 10 minutes from now, as any call renews it. The lease keeps the
+# start of the claim it replaces.
+cmd_restore() {
+  local mine="${1:-}" kind="${2:-}" expires="${3:-}" session="${4:-}" reason="${5:-}"
+  case "$kind" in auto | claim) ;; *) kind="" ;; esac
+  case "$expires" in '' | *[!0-9]*) kind="" ;; esac
+  if [ $# -ne 5 ] || [ -z "$kind" ] || [ -z "$mine" ]; then
+    usage_error "usage: sim restore <own claim's reason> <kind> <expires> <session> <reason>"
+  fi
+  acquire_lock --no-wait
+  if ! lease_read; then
+    echo "No lease to restore over."
+    return 0
+  fi
+  [ "$L_TREE" = "$HOLDER" ] || lease_refuse
+  if [ "$L_KIND" != claim ] || [ "$L_REASON" != "$mine" ]; then
+    echo "Kept: $(lease_describe)"
+    return 0
+  fi
+  # Never longer than the claim being undone.
+  [ "$expires" -le "$L_EXPIRES" ] || expires=$L_EXPIRES
+  [ "$kind" != auto ] || expires=$(($(date +%s) + AUTO_LEASE_SECONDS))
+  drop_yield
+  # The app tests ran past the lease's last moment, and this ends them.
+  [ -z "$L_YIELD" ] || [ -n "$L_KEEP" ] || [ "$expires" -le "$L_YIELD" ] || expires=$L_YIELD
+  if [ "$expires" -gt "$(date +%s)" ]; then
+    lease_write "$expires" "$kind" "$reason" "$session" "$L_SINCE" "$L_YIELD" "$L_KEEP"
+    lease_read
+    echo "Restored: $(lease_describe)"
+  else
+    USAGE_LEASE=$(lease_held)
+    rm -f "$LEASE"
+    safari_pending "${L_SESSION:--}"
+    echo "Released: the earlier claim has run out."
+  fi
+}
+
+# For hooks. It ends the lease only when this holder holds it and session ID took it,
+# and it is never refused. --auto-only keeps a claim, and exits 4 to say so.
+cmd_release_session() {
+  local session="${1:-}" auto_only=0
+  USAGE_ARGS="$*"
+  case "${2:-}" in
+    "") ;;
+    --auto-only) auto_only=1 ;;
+    *) session="" ;;
+  esac
+  case "$session" in '' | -*) session="" ;; esac
+  if [ -z "$session" ] || [ $# -gt 2 ]; then
+    usage_error "usage: sim release-session <session id> [--auto-only]"
+  fi
+  # The hook has its own retry and time limit.
+  acquire_lock --no-wait
+  note_expired
+  if ! lease_read; then
+    # As in release, for a lease this session took.
+    stop_pending_safari "$session"
+    echo "No lease to release."
+  elif [ "$L_TREE" != "$HOLDER" ]; then
+    echo "Kept: another worktree holds the simulator."
+  elif [ "${L_SESSION:--}" != "$session" ]; then
+    echo "Kept: session ${L_SESSION:--} took this lease."
+  elif [ "$auto_only" -eq 1 ] && [ "$L_KIND" = claim ]; then
+    USAGE_OUTCOME=kept
+    echo "Kept: this session's claim, $(lease_describe)"
+    exit 4
+  else
+    USAGE_LEASE=$(lease_held)
+    rm -f "$LEASE"
+    stop_safari
+    echo "Released."
+  fi
+}
+
+# Takes no lock and is never refused: it only reads a file that changes by rename.
+# --raw prints free, other (another holder has it), or this holder's lease as
+# "<kind> <expires> <session> <reason>", where kind is auto or claim.
+cmd_who() {
+  case "${1:-}" in
+    "")
+      if lease_read; then
+        echo "held by $(lease_describe)"
+        others_waiting "$L_TREE"
+        if [ "$W_COUNT" -gt 0 ] && hands_over; then
+          handover_at "$W_FIRST"
+          echo "Goes to the next in line by $(/bin/date -r "$H_AT" '+%H:%M:%S'), because others wait."
+        fi
+      else
+        echo "free"
+      fi
+      local i
+      queue_read
+      [ "$Q_COUNT" -eq 0 ] || echo "In line:"
+      for ((i = 0; i < Q_COUNT; i++)); do echo "  $((i + 1)). $(queue_describe "$i")"; done
+      ;;
+    --raw)
+      if ! lease_read; then
+        echo free
+      elif [ "$L_TREE" != "$HOLDER" ]; then
+        echo other
+      else
+        echo "${L_KIND:-auto} $L_EXPIRES ${L_SESSION:--} $L_REASON"
+      fi
+      ;;
+    *) usage_error "usage: sim who [--raw]" ;;
+  esac
+}
+
+cmd_stats() {
+  local days="${1:-30}"
+  case "$days" in '' | *[!0-9]*) usage_error "usage: sim stats [days]" ;; esac
+  [ -f "$USAGE_LOG" ] || { echo "No usage log yet: $USAGE_LOG"; return 0; }
+  echo "Usage log: $USAGE_LOG (last $days days)"
+  # Sort only durations and categories, never historical arguments. Reading
+  # rows in duration order gives nearest-rank percentiles per command. Rows have ten
+  # fields (the oldest), eleven (the reason) or more (blocker and lease).
+  awk -F '\t' -v since="$(($(date +%s) - days * 86400))" '
+    $2 >= since && NF >= 10 {
+      print $8 "\t" $5 ($6 == "-" ? "" : " " $6) "\t" $9 "\t" (NF >= 11 ? $11 : "legacy") \
+        "\t" (NF >= 12 ? $12 : "-") "\t" (NF >= 13 ? $13 : "-")
+    }' "$USAGE_LOG" | LC_ALL=C sort -n | awk -F '\t' '
+    $2 == "lease-expired" {
+      expired++
+      if ($6 ~ /^held:[0-9]+$/) { held += substr($6, 6) + 0; heldn++ }
+      next
+    }
+    {
+      key = $2
+      calls[key]++; ms[key] += $1; total++
+      duration[key, calls[key]] = $1
+      if ($3 != "ok") bad[key]++
+      if ($3 == "timeout") slow[key]++
+      if ($3 != "ok" && $3 != "kept") reason[$4]++
+      outcome[$3]++
+      if ($3 == "lease-refused" || $3 == "lock-busy") blocked[$3 "\t" ($5 == "-" ? "(not logged)" : $5)]++
+    }
+    END {
+      if (!total) { print "No calls in that time."; exit }
+      printf "%-34s %6s %6s %8s %8s %8s %8s %8s\n", "command", "calls", "not ok", "timeout", "avg ms", "max ms", "p50 ms", "p95 ms"
+      for (k in calls) {
+        n = calls[k]
+        printf "%-34s %6d %6d %8d %8d %8d %8d %8d\n", k, n, bad[k], slow[k], ms[k] / n, duration[k,n], duration[k,int((n+1)/2)], duration[k,int((95*n+99)/100)]
+      }
+      printf "\nOutcomes:"
+      for (o in outcome) printf " %s=%d", o, outcome[o]
+      printf "\nReasons:"
+      for (r in reason) printf " %s=%d", r, reason[r]
+      printf "\n"
+      if (length(blocked)) {
+        print "\nRefused, by who held the device or the lock:"
+        for (k in blocked) { split(k, f, "\t"); printf "  %6d  %-14s %s\n", blocked[k], f[1], f[2] }
+      }
+      if (expired) {
+        printf "\nLeases that ran out: %d", expired
+        if (heldn) printf ", held %d min on average", held / heldn / 60
+        printf "\n"
+      }
+    }'
+  stats_line "$days"
+}
+
+# The line in the last DAYS: how long the waits were and who held the device meanwhile, and
+# what the holds were spent on. A hold is known from the line that ended it (field 13,
+# held:<s>), so one with no such line counts as "(no record)". App-test
+# runs come from app-tests.tsv beside this log, which a project's test script may write. Reasons are never printed.
+stats_line() {
+  local tests
+  tests="$(dirname "$USAGE_LOG")/app-tests.tsv"
+  [ -f "$tests" ] || tests=/dev/null
+  # Rows of: seconds, type, start, end, holder. By length, so each list is filled in order.
+  # OFMT, because awk prints a time with a fraction as 1.79798e+09.
+  # A hold counts in full when it ended in the window, so calls and tests are read from a
+  # day before it.
+  LC_ALL=C awk -F '\t' -v OFS='\t' -v OFMT=%.3f -v from="$(($(date +%s) - $1 * 86400))" '
+    $2 !~ /^[0-9]+$/ || $2 < from - 86400 { next }
+    FILENAME != ARGV[1] {
+      if ($7 ~ /^[0-9]+$/) print $7 + 0, "test", $2 - $7, $2, $3
+      if ($2 >= from && NF >= 12 && $12 ~ /^[0-9]+$/) print $12 + 0, "build", 0, 0, $3
+      next
+    }
+    NF < 10 || $8 !~ /^[0-9]+$/ { next }
+    $5 == "claim" && $6 == "--wait" {
+      # A claim that found the device free did not wait.
+      if ($8 >= 2000 && $2 >= from) print $8 / 1000, ($7 == 0 ? "wait" : "gaveup"), $2 - $8 / 1000, $2, $3
+      next
+    }
+    NF >= 13 && $13 ~ /^held:[0-9]+$/ {
+      held = substr($13, 6) + 0
+      end = $2
+      if ($5 == "lease-expired" && $10 ~ /^expires=[0-9]+ /) {
+        # Its folder may have gone before that.
+        if (substr($10, 9) + 0 < end) end = substr($10, 9) + 0
+        split($10, f, " ")
+        # One that would have ended before its last moment anyway was not cut short.
+        if (end >= from && f[3] ~ /^yield=[0-9]+$/ && end >= substr(f[3], 7) + 0) print 0, "cut", 0, 0, $3
+      }
+      if (end >= from) print held, "hold", end - held, end, $3
+      next
+    }
+    # `shell` wraps other calls that are logged too.
+    $5 ~ /^(run|screenshot|install|openurl|boot|ui)$/ { print $8 / 1000, "call", $2 - $8 / 1000, $2, $3 }
+  ' "$USAGE_LOG" "$tests" | LC_ALL=C sort -n | LC_ALL=C awk -F '\t' -v now="$(date +%s)" '
+    function shared(s1, e1, s2, e2,  s, e) {
+      s = s1 > s2 ? s1 : s2; e = e1 < e2 ? e1 : e2
+      return e > s ? e - s : 0
+    }
+    $2 == "wait" || $2 == "gaveup" {
+      w++; wait[w] = $1; ws[w] = $3; we[w] = $4; waited += $1
+      if ($2 == "gaveup") gaveup++
+      b = int((now - $4) / 604800); if (b > last) last = b
+      bn[b]++; bsum[b] += $1; block[b, bn[b]] = $1
+    }
+    $2 == "hold" { h++; hold[h] = $1; hs[h] = $3; he[h] = $4; ht[h] = $5; heldfor += $1; of[$5, ++own[$5]] = h }
+    $2 == "cut" { cut++ }
+    $2 == "build" { build[++builds] = $1 }
+    $2 == "call" || $2 == "test" { u++; us[u] = $3; ue[u] = $4; ut[u] = $5; uk[u] = $2 }
+    $2 == "test" { run[$5, ++runs[$5]] = u }
+    END {
+      if (w) {
+        printf "\nWaits in line: %d, %.1f h in all, %d gave up. In minutes:\n", w, waited / 3600, gaveup
+        printf "  %-18s %6s %8s %8s %8s\n", "days ago", "waits", "median", "longest", "total"
+        for (b = 0; b <= last; b++) if (bn[b])
+          printf "  %-18s %6d %8.1f %8.1f %8.1f\n", b * 7 " to " (b + 1) * 7, bn[b], block[b, int((bn[b] + 1) / 2)] / 60, block[b, bn[b]] / 60, bsum[b] / 60
+        for (i = 1; i <= w; i++) {
+          rest = wait[i]
+          for (j = 1; j <= h; j++) {
+            s = shared(ws[i], we[i], hs[j], he[j])
+            if (s) { meanwhile[ht[j]] += s; rest -= s }
+          }
+          if (rest > 0) meanwhile["(no record)"] += rest
+        }
+        print "\nWho held it meanwhile, in minutes of waiting:"
+        for (k in meanwhile) if (meanwhile[k] >= 3) printf "  %8.1f  %s\n", meanwhile[k] / 60, k | "LC_ALL=C sort -rn"
+        close("LC_ALL=C sort -rn")
+      }
+      if (h && heldfor) {
+        for (i = 1; i <= u; i++) for (j = 1; j <= own[ut[i]]; j++) {
+          k = of[ut[i], j]
+          s = shared(us[i], ue[i], hs[k], he[k])
+          # A call made while the app tests run is their time, not counted twice.
+          if (s && uk[i] == "call") for (m = 1; m <= runs[ut[i]]; m++) {
+            t = run[ut[i], m]
+            s -= shared(us[i], ue[i], us[t], ue[t])
+          }
+          if (s > 0) spent[uk[i]] += s
+        }
+        c = 100 * spent["call"] / heldfor; t = 100 * spent["test"] / heldfor
+        printf "\nHolds: %d, %.1f h in all, median %.1f min, longest %.1f min. %d cut short for the next in line.\n", \
+          h, heldfor / 3600, hold[int((h + 1) / 2)] / 60, hold[h] / 60, cut
+        printf "  spent on: sim calls %.0f%%, app tests %.0f%%, neither %.0f%%\n", c, t, (c + t < 100 ? 100 - c - t : 0)
+      }
+      if (builds) printf "\nApp-test builds: %d, median %d s, longest %d s\n", builds, build[int((builds + 1) / 2)], build[builds]
+    }'
+}
+
+# The selected Xcode, so a renamed or beta one counts. With the command line tools
+# selected, or nothing, the usual place.
+xcode_bundle() {
+  local dir
+  dir=$(xcode-select -p 2>/dev/null || true)
+  dir=${dir%/}
+  case "$dir" in
+    *.app/Contents/Developer) echo "${dir%/Contents/Developer}" ;;
+    *) echo /Applications/Xcode.app ;;
+  esac
+}
+
+# A companion started before an Xcode update stays bound to the old CoreSimulator and
+# does not error: it returns one null element, so screen_mapper.py reports "0 elements".
+# `/usr/bin/stat` by absolute path: `-f %m` is BSD syntax, and Homebrew's GNU stat reads
+# it as a filesystem dump, which changes constantly.
+ensure_fresh_companion() {
+  local xc
+  xc=$(/usr/bin/stat -f %m "$(xcode_bundle)" 2>/dev/null || echo 0)
+  if [ ! -f "$COMPANION_STAMP" ] || [ "$(cat "$COMPANION_STAMP" 2>/dev/null)" != "$xc" ]; then
+    pkill -x idb_companion 2>/dev/null || true
+    rm -rf "$IDB_TMP" 2>/dev/null || true
+    echo "$xc" > "$COMPANION_STAMP"
+    echo "sim: Xcode changed — retired stale idb_companion" >&2
+  fi
+}
+
+# coreutils `timeout` signals its whole process group, so a hung idb child stops too.
+# It is skipped on a machine without coreutils.
+run_limited() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 "${SIM_TIMEOUT:-60}" "$@"
+  else
+    "$@"
+  fi
+}
+
+report_limit() {
+  # 124 is timeout's own exit status; 137 is its -k kill.
+  case "$2" in
+    124 | 137) echo "sim: $1 hit the ${SIM_TIMEOUT:-60}s limit. Set SIM_TIMEOUT to allow longer." >&2 ;;
+  esac
+}
+
+# Prints the UDID of the device to use, or explains and fails. $SIM_DEVICE or
+# $JV_SIM_DEVICE, its older name (a name or a UDID), wins, then ios_device in the config,
+# else "device-tools", then the one booted device.
+# $1, when given, is the output of `xcrun simctl list devices available` to use.
+resolve_device() {
+  local devices booted explicit="${SIM_DEVICE:-${JV_SIM_DEVICE:-}}" want udid
+  want="${explicit:-${CONFIG_DEVICE:-device-tools}}"
+  if [ $# -ge 1 ]; then devices=$1; else devices=$(xcrun simctl list devices available); fi
+  booted=$(printf '%s\n' "$devices" | grep "(Booted)" || true)
+  udid=$(printf '%s\n' "$devices" | grep -F -e "$want (" -e "($want)" \
+    | sed -nE 's/.*\(([A-F0-9-]{36})\).*/\1/p' | head -1 || true)
+  if [ -z "$udid" ] && [ -z "$explicit" ] && [ "$(printf '%s' "$booted" | grep -c .)" -eq 1 ]; then
+    udid=$(printf '%s\n' "$booted" | sed -nE 's/.*\(([A-F0-9-]{36})\).*/\1/p')
+  fi
+  if [ -z "$udid" ]; then
+    {
+      echo "ERROR: no device named \"$want\". Create it, or set SIM_DEVICE to one of these:"
+      echo "  xcrun simctl create \"$want\" \"iPhone 16 Pro\""
+      printf '%s\n' "$devices" | grep -E "iPhone|\(Booted\)"
+    } >&2
+    return 1
+  fi
+  # The scripts drive the first booted device, so a second one splits taps from reads.
+  local other
+  other=$(printf '%s\n' "$booted" | grep -v -F "($udid)" || true)
+  if [ -n "$other" ]; then
+    {
+      echo "ERROR: another simulator is booted, and the scripts drive the first booted device:"
+      printf '%s\n' "$other"
+      echo "Shut it down with xcrun simctl shutdown <udid> if no session is using it,"
+      echo "or set SIM_DEVICE to use it."
+    } >&2
+    return 1
+  fi
+  echo "$udid"
+}
+
+# For the scripts, through common/device_utils.py. A device that does not resolve is left
+# to the scripts, which take the first booted one, or the one --udid names.
+export_device() {
+  local udid
+  if udid=$(resolve_device 2>/dev/null); then
+    export SIM_UDID="$udid"
+  else
+    unset SIM_UDID
+  fi
+}
+
+# When a lease ends. MobileSafari and the WebKit processes a web check leaves held about
+# 1.6 GB on the booted device when measured, and the
+# device stays up for hours after the check. The caller holds the lock and no lease is
+# live, so no holder is using Safari. Quiet, and never a failure: a device that is down
+# or does not resolve is skipped, and `simctl terminate` exits non-zero when Safari is not
+# running. Each simctl call is bounded, because `release` must stay quick.
+stop_safari() {
+  local devices udid
+  rm -f "$SAFARI_PENDING" 2>/dev/null || true
+  devices=$( (login_path; SIM_TIMEOUT=$SAFARI_STOP_SECONDS run_limited xcrun simctl list devices available) 2>/dev/null) || return 0
+  udid=$(resolve_device "$devices" 2>/dev/null) || return 0
+  printf '%s\n' "$devices" | grep -F "($udid) (Booted)" >/dev/null || return 0
+  ( login_path; SIM_TIMEOUT=$SAFARI_STOP_SECONDS run_limited xcrun simctl terminate "$udid" com.apple.mobilesafari ) >/dev/null 2>&1 || true
+}
+
+# Writes ios/disabled-services as the launchd overrides of a device that is down, or, with
+# all 1, turns every service back on. `simctl boot --disabledJob` cannot do it: it writes
+# the file under /private/tmp, and iOS 27 reads /private/var/tmp. Every
+# cold boot writes it again, because a restart of the Mac may empty that folder. Entries
+# that launchd made itself, all "enabled", stay. A failure only costs memory.
+write_overrides() {  # udid all
+  /usr/bin/python3 -I - "$OVERRIDES_DIR/com.apple.CoreSimulator.SimDevice.$1" "$2" "$DISABLED_SERVICES" <<'PY'
+import os, plistlib, sys
+folder, all_on, listed = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+path = os.path.join(folder, "disabled.plist")
+os.makedirs(folder, mode=0o700, exist_ok=True)
+if os.path.islink(folder) or os.stat(folder).st_uid != os.getuid():
+    sys.exit("sim: %s is not this user's own folder" % folder)
+try:
+    with open(path, "rb") as f:
+        jobs = {k: v for k, v in plistlib.load(f).items() if v is not True}
+except FileNotFoundError:
+    jobs = {}
+if not all_on:
+    with open(listed) as f:
+        jobs.update((l.strip(), True) for l in f if l.strip() and not l.startswith("#"))
+with open(path + ".new", "wb") as f:
+    plistlib.dump(jobs, f)
+os.chmod(path + ".new", 0o644)
+os.replace(path + ".new", path)
+PY
+}
+
+# Says so when a device that just booted did not take the list, as after an Xcode or iOS
+# update that moves the file again. The first service on the list stands for all of them.
+check_overrides() {  # udid
+  local seen first
+  first=$(sed -n '/^[^#[:space:]]/{p;q;}' "$DISABLED_SERVICES")
+  [ -n "$first" ] || return 0
+  seen=$(SIM_TIMEOUT=10 run_limited xcrun simctl spawn "$1" launchctl print-disabled system 2>/dev/null) || return 0
+  ! grep -F "\"$first\" => disabled" <<<"$seen" >/dev/null || return 0
+  echo "NOTE: iOS ignored the disabled services, so the device takes about 1 GB more memory. An Xcode or iOS update may have moved the file it reads: see write_overrides in bin/sim." >&2
+}
+
+cmd_boot() {
+  local restart=0 all=0 a
+  for a in "$@"; do
+    case "$a" in
+      --restart) restart=1 ;;
+      --all-services) all=1 ;;
+      *) usage_error "usage: sim boot [--restart [--all-services]]" ;;
+    esac
+  done
+  # Services change only as the device boots, so on its own it could do nothing.
+  [ "$all" -eq 0 ] || [ "$restart" -eq 1 ] || usage_error "usage: sim boot [--restart [--all-services]]"
+
+  USAGE_ARGS="$*"
+  lock_device
+  ensure_fresh_companion
+
+  login_path
+  # One read of the devices serves the whole call, except after a --restart shutdown.
+  local devices udid
+  devices=$(xcrun simctl list devices available) || true
+  udid=$(resolve_device "$devices") || exit 1
+
+  USAGE_BOOT=warm
+  [ "$restart" -eq 0 ] || USAGE_BOOT=restart
+  if [ "$restart" -eq 1 ]; then
+    # Failed taps across the app need this: a new companion alone does not fix them,
+    # and idb does not start one by itself after the simulator restarts.
+    pkill -x idb_companion 2>/dev/null || true
+    xcrun simctl shutdown "$udid" 2>/dev/null || true
+    devices=$(xcrun simctl list devices available) || true
+  fi
+  # Any boot from shut down needs the same: after the idle shutdown, the old companion
+  # still reads the tree but every tap fails, until a new one connects.
+  local fresh=$restart down=0
+  if ! printf '%s\n' "$devices" | grep -F "($udid) (Booted)" >/dev/null; then
+    fresh=1 down=1
+    [ "$restart" -eq 1 ] || USAGE_BOOT=cold
+    pkill -x idb_companion 2>/dev/null || true
+  fi
+  # How much memory is free as a boot starts, for the log: a cold boot under pressure is
+  # slow, and pushes CI into swap.
+  [ "$fresh" -eq 0 ] ||
+    USAGE_MEM=$(memory_pressure -Q 2>/dev/null | sed -n 's/.*percentage: \([0-9]*\)%.*/\1/p' || true)
+  if [ "$down" -eq 1 ]; then
+    # With no list, only --all-services writes: it clears what an earlier list turned off.
+    { [ -z "$DISABLED_SERVICES" ] && [ "$all" -eq 0 ]; } || write_overrides "$udid" "$all" ||
+      echo "NOTE: could not write the disabled services, so the device takes about 1 GB more memory." >&2
+    xcrun simctl boot "$udid"
+  fi
+  SIM_TIMEOUT="${SIM_BOOT_TIMEOUT:-180}" run_limited xcrun simctl bootstatus "$udid" -b >/dev/null || {
+    echo "ERROR: $udid did not finish booting." >&2; exit 1; }
+  [ "$fresh" -eq 0 ] || idb connect "$udid" >/dev/null
+  [ "$down" -eq 0 ] || [ "$all" -eq 1 ] || [ -z "$DISABLED_SERVICES" ] || check_overrides "$udid"
+
+  # bootstatus has said it is up, so the state in $devices, from before the boot, is cut off.
+  echo "Booted: $(printf '%s\n' "$devices" | grep -F "($udid)" | sed -E 's/^ *//; s/ \([A-Za-z ]+\) *$//')"
+  [ "$fresh" -eq 0 ] || echo "Open a page: sim openurl <url>. Launch an app: sim run app_launcher.py --restart <bundle id>"
+}
+
+script_names() {
+  local f
+  for f in ${PROJECT_SCRIPTS:+"$PROJECT_SCRIPTS"/*} "$SCRIPTS_DIR"/*; do
+    [ ! -f "$f" ] || printf '%s\n' "${f##*/}"
+  done | sort -u | tr '\n' ' '
+}
+
+# The path of script NAME: the project's own first, then ios/scripts. Fails when neither
+# has it.
+script_path() {
+  if [ -n "$PROJECT_SCRIPTS" ] && [ -f "$PROJECT_SCRIPTS/$1" ]; then
+    echo "$PROJECT_SCRIPTS/$1"
+  elif [ -f "$SCRIPTS_DIR/$1" ]; then
+    echo "$SCRIPTS_DIR/$1"
+  else
+    return 1
+  fi
+}
+
+# The option names in ARGS..., for the log of a script whose options are not known here:
+# no values, no positional arguments, nothing after `--`. An option that follows another
+# one is left out, because it may be that one's value (`--type --secret`). So a new script
+# cannot put typed text, a URL or a path in the log.
+option_names() {
+  local a name out="" open=0
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      -*) ;;
+      *) open=0; continue ;;
+    esac
+    name=${a%%=*}
+    if [ "$open" -eq 0 ] && [[ $name =~ ^-(-[A-Za-z][A-Za-z0-9-]*|[A-Za-z])$ ]]; then
+      out="${out:+$out }$name"
+    fi
+    # --name=value is complete. Anything else may still take the next argument.
+    case "$a" in --*=*) ;; *) open=1 ;; esac
+  done
+  printf '%s' "$out"
+}
+
+cmd_run() {
+  [ $# -ge 1 ] || usage_error "usage: sim run <script> [args...]"
+  local script="$1"; shift
+  case "$script" in
+    "" | */* | *..*) usage_error "ERROR: not a script name: $script (one of: $(script_names))" ;;
+  esac
+  script_path "$script" >/dev/null || usage_error "ERROR: no such script: $script (one of: $(script_names))"
+
+  USAGE_SCRIPT="$script"
+  # Keep only option names, except for scripts that take nothing but numbers and modes.
+  USAGE_ARGS=""
+  case "$script" in
+    keyboard.py | navigator.py | app_launcher.py)
+      # Parse a copy of argv. A value may itself look like a flag, even on
+      # invalid input. Never reinterpret it as an identifier or operation.
+      local option name value
+      local -a options=("$@")
+      local i
+      for ((i=0; i<$#; i++)); do
+        option=${options[i]}
+        name=${option%%=*}
+        value=""
+        case "$name" in
+          --all | --assert-visible | --clear | --dismiss | --force | --list | \
+          --screenshot-coords | --slow | --tap | --wait-for-debugger) ;;
+          --button | --count | --enter-text | --expect-gone-id | --expect-id | \
+          --filter | --find-exact | --find-id | --find-text | --find-type | --index | \
+          --install | --interval-ms | --key | --key-sequence | --launch | --open-url | \
+          --restart | --screenshot-height | --screenshot-width | --state | --tap-at | \
+          --tap-count | --terminate | --type | --udid | --uninstall | --wait | --wait-for | --wait-gone)
+            if [[ "$option" == *=* ]]; then
+              value=${option#*=}
+            elif [ $((i+1)) -lt "$#" ]; then
+              i=$((i+1))
+              value=${options[i]}
+            fi ;;
+          --) break ;;
+          --*) break ;; # Unknown arity, so stop logging.
+          *) continue ;; # e.g. second coordinate of --tap-at
+        esac
+        case "$name" in
+          --find-id | --expect-id | --expect-gone-id)
+            if [ -n "$value" ] && [[ "$value" != -* ]]; then
+              local tag
+              tag=$(printf '%s' "$value" | /usr/bin/perl -MDigest::SHA=sha256_hex -0777 -ne 'print substr(sha256_hex($_),0,12)') || tag=""
+              [ -z "$tag" ] || name="$name#$tag"
+            fi ;;
+        esac
+        USAGE_ARGS="${USAGE_ARGS:+$USAGE_ARGS }$name"
+      done
+      ;;
+    gesture.py | screen_mapper.py) USAGE_ARGS="$*" ;;
+    *) USAGE_ARGS=$(option_names "$@") ;;
+  esac
+
+  lock_device
+  ensure_fresh_companion
+  exec_script "$script" "$@"
+}
+
+# Runs one script under the time limit. The caller holds the lock.
+exec_script() {
+  local script="$1" path; shift
+  path=$(script_path "$script") || { echo "ERROR: no such script: $script" >&2; return 1; }
+  local run_id
+  run_id="run-$(date +%Y%m%d-%H%M%S)-$$"
+  # A per-run directory, never a shared one: a leftover screenshot from the
+  # previous cycle read as current evidence is a false verdict.
+  local art="${HOLDER}/.sim-artifacts/${run_id}"
+
+  local interp="python3"
+  case "$script" in *.sh) interp="bash" ;; esac
+
+  local args=() a
+  for a in "$@"; do args+=("${a//\{art\}/$art}"); done
+
+  local status=0
+  mkdir -p "$art"
+  (
+    login_path
+    export_device
+    cd "$HOLDER"
+    export SIM_ARTIFACT_DIR="$art"
+    # A project's script finds the shared common/ here when its own folder has none.
+    export PYTHONPATH="$SCRIPTS_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    # ${args[@]+...}: macOS bash 3.2 treats an empty array as unset under set -u.
+    run_limited "$interp" "$path" ${args[@]+"${args[@]}"}
+  ) || status=$?
+  if [ "$status" = 1 ] && [ "$script" = navigator.py ] && [ -f "$art/.reason" ]; then
+    USAGE_REASON=$(cat "$art/.reason")
+    rm -f "$art/.reason"
+  elif [ "$status" = 1 ]; then
+    case "$script" in
+      keyboard.py) USAGE_REASON=keyboard-failed ;;
+      screen_mapper.py) USAGE_REASON=map-failed ;;
+      gesture.py) USAGE_REASON=gesture-failed ;;
+      app_launcher.py) USAGE_REASON=app-command-failed ;;
+    esac
+  fi
+  report_limit "$script" "$status"
+
+  if [ -n "$(ls -A "$art" 2>/dev/null)" ]; then
+    echo
+    echo "Artifacts:"
+    find "$art" -type f | sed 's/^/  /'
+  else
+    rmdir "$art" 2>/dev/null || true
+  fi
+  return $status
+}
+
+cmd_screenshot() {
+  # Resizing uses sips (macOS built-in), never PIL.
+  local size="${1:-half}"
+  local pct=50
+  case "$size" in
+    full) pct=100 ;; half) pct=50 ;; quarter) pct=25 ;; thumb) pct=12 ;;
+    *) usage_error "usage: sim screenshot [full|half|quarter|thumb]" ;;
+  esac
+
+  local run_id
+  run_id="shot-$(date +%Y%m%d-%H%M%S)-$$"
+  local dir="${HOLDER}/.sim-artifacts/${run_id}"
+  local png="${dir}/screenshot.png"
+
+  USAGE_ARGS="$size"
+  lock_device
+
+  local udid
+  udid=$(login_path; resolve_device) || exit 1
+  mkdir -p "$dir"
+  local status=0
+  ( login_path; run_limited xcrun simctl io "$udid" screenshot "$png" ) >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 0 ]; then
+    report_limit screenshot "$status"
+    case "$status" in 124 | 137) exit "$status" ;; esac
+    echo "ERROR: screenshot failed. Is the simulator booted? (sim boot)" >&2
+    exit 1
+  fi
+  if [ "$pct" -ne 100 ]; then
+    # Scale both axes. -Z limits the longest edge, which was shrinking
+    # portrait screenshots twice when given a fraction of their width.
+    local width height
+    read -r width height < <(sips -g pixelWidth -g pixelHeight "$png" |
+      awk '/pixelWidth:/ {w=$2} /pixelHeight:/ {h=$2} END {if(w && h) print w,h}')
+    width=$(((width * pct + 50) / 100))
+    height=$(((height * pct + 50) / 100))
+    sips -z "$height" "$width" "$png" >/dev/null
+  fi
+  echo "$png"
+}
+
+# Opening a URL takes over the device, as an install does, so it takes the same lease.
+cmd_openurl() {
+  local url="${1:-}" scheme='^[a-zA-Z][a-zA-Z0-9+.-]*://'
+  if [ $# -ne 1 ] || ! [[ $url =~ $scheme ]]; then
+    usage_error "usage: sim openurl <url>   (http://, https:// or <scheme>://)"
+  fi
+  USAGE_ARGS="[redacted]"
+
+  lock_device
+  take_auto_lease "opened a URL"
+
+  local udid status=0
+  udid=$(login_path; resolve_device) || exit 1
+  ( login_path; run_limited xcrun simctl openurl "$udid" "$url" ) || status=$?
+  if [ "$status" -ne 0 ]; then
+    report_limit openurl "$status"
+    echo "ERROR: could not open the URL (exit $status). Is the simulator booted? (sim boot)" >&2
+    case "$status" in 124 | 137) exit "$status" ;; *) exit 1 ;; esac
+  fi
+  echo "Opened: $url"
+  AUTO_LEASE=0
+}
+
+# Installing a build takes over the device, so it also claims it: every check that
+# starts with an install is protected with no rule to remember.
+cmd_install() {
+  local app="${1:-}"
+  if [ $# -ne 1 ] || [ ! -d "$app" ]; then
+    usage_error "usage: sim install <path to the .app>"
+  fi
+  app="$(cd "$app" && pwd)"
+  USAGE_SCRIPT="app_launcher.py"
+  USAGE_ARGS="$app"
+
+  lock_device
+  take_auto_lease "installed a build"
+  ensure_fresh_companion
+  exec_script app_launcher.py --install "$app"
+  AUTO_LEASE=0
+}
+
+# Device settings and the lock button. The skills sent these through `sim shell`, with no
+# lock and no lease check, and only a claim chained before them as a guard.
+# Only these few, not a general exec. A change outlives the call, so it takes the 10-minute
+# lease, as openurl does, and the holder puts the setting back before it releases. A read
+# takes none.
+cmd_ui() {
+  local option="${1:-}" ok=0 change=1 duration="" reason="changed a device setting"
+  case "$option" in
+    appearance)
+      case "$#/${2:-}" in
+        1/) ok=1 change=0 ;;
+        2/light | 2/dark) ok=1 ;;
+      esac
+      ;;
+    content_size)
+      case "$#/${2:-}" in
+        1/) ok=1 change=0 ;;
+        2/extra-small | 2/small | 2/medium | 2/large | 2/extra-large | 2/extra-extra-large | \
+          2/extra-extra-extra-large | 2/accessibility-medium | 2/accessibility-large | \
+          2/accessibility-extra-large | 2/accessibility-extra-extra-large | \
+          2/accessibility-extra-extra-extra-large | 2/increment | 2/decrement) ok=1 ;;
+      esac
+      ;;
+    button)
+      # idb's LOCK. The skills wake the device with a short press: --duration 0.05.
+      reason="pressed the lock button"
+      case "$#/${2:-}/${3:-}" in
+        2/lock/ | 2/LOCK/) ok=1 ;;
+        4/lock/--duration | 4/LOCK/--duration)
+          if [[ "${4:-}" =~ ^[0-9](\.[0-9]{1,3})?$ ]]; then ok=1 duration=$4; fi
+          ;;
+      esac
+      ;;
+  esac
+  if [ "$ok" -eq 0 ]; then
+    usage_error "usage: sim ui appearance [light|dark]
+       sim ui content_size [<size>|increment|decrement]
+       sim ui button lock [--duration <seconds, under 10>]"
+  fi
+  USAGE_SCRIPT=$option
+  shift
+  USAGE_ARGS="$*"
+
+  lock_device
+  [ "$change" -eq 0 ] || take_auto_lease "$reason"
+  [ "$option" != button ] || ensure_fresh_companion
+
+  local udid status=0
+  udid=$(login_path; resolve_device) || exit 1
+  if [ "$option" = button ]; then
+    ( login_path; run_limited idb ui button LOCK --udid "$udid" ${duration:+--duration "$duration"} ) || status=$?
+  else
+    ( login_path; run_limited xcrun simctl ui "$udid" "$option" "$@" ) || status=$?
+  fi
+  if [ "$status" -ne 0 ]; then
+    report_limit "ui $option" "$status"
+    echo "ERROR: ui $option failed (exit $status). Is the simulator booted? (sim boot)" >&2
+    case "$status" in 124 | 137) exit "$status" ;; *) exit 1 ;; esac
+  fi
+  [ "$change" -eq 0 ] || [ "$option" = button ] || echo "Set: $option $1"
+  [ "$option" != button ] || echo "Pressed: lock${duration:+ for $duration s}"
+  AUTO_LEASE=0
+}
+
+# Runs a command in the holder folder with the login PATH. It takes no lock: not for device
+# commands. Its command is not logged: it can carry typed text.
+cmd_shell() {
+  [ $# -ge 1 ] || usage_error "usage: sim shell <command...>"
+  ( login_path; cd "$HOLDER" && eval "$*" )
+}
+
+# --- Idle shutdown ------------------------------------------------------------------------
+# A booted simulator holds 1.3 GB or more, and a forgotten one stays
+# booted for days. examples/sim-idle.plist runs this every 10 minutes. It shuts the device down only
+# when nothing can be using it, and otherwise says why it kept it. The next `boot` pays
+# the boot time.
+
+# Seconds since the last call that used the device, or nothing. `who`, `release` and
+# the hooks' `release-session` run all day without touching it, so they do not count.
+last_use_age() {
+  [ -f "$USAGE_LOG" ] || return 0
+  awk -F '\t' -v now="$(date +%s)" '
+    ($5 == "boot" || $5 == "run" || $5 == "screenshot" || $5 == "openurl" || $5 == "install" ||
+      $5 == "claim" || $5 == "ui") && $9 != "usage" && $2 ~ /^[0-9]+$/ && $2 + 0 > last { last = $2 + 0 }
+    END { if (last) print now - last }' "$USAGE_LOG"
+}
+
+# Seconds since the device booted, from its launchd_sim's elapsed time ([[dd-]hh:]mm:ss),
+# or nothing when there is no such process. awk reads to the end: this script ignores
+# SIGPIPE, so a reader that stops early makes ps fail with "Broken pipe", and pipefail
+# ends the call. It happened under launchd.
+boot_age() {
+  ps -axo etime=,command= | awk -v dev="/Devices/$1/" '
+    !found && $2 ~ /(^|\/)launchd_sim$/ && index($0, dev) {
+      found = 1
+      e = $1; d = 0
+      if (index(e, "-")) { split(e, p, "-"); d = p[1]; e = p[2] }
+      n = split(e, t, ":"); s = 0
+      for (i = 1; i <= n; i++) s = s * 60 + t[i]
+      print d * 86400 + s
+    }'
+}
+
+# --- Poster cache ------------------------------------------------------------------------
+# Every cold boot renders the lock-screen wallpaper gallery again: a light and a dark
+# set for each wallpaper, about 160 MB, under a hardware identifier that is new on each
+# boot. Nothing removes the old sets, so with an idle shutdown one device's store grew
+# to 6.5 GB. The sets are a cache: the next boot renders one again.
+# Alerts may read this function's WARNING lines and its "Poster cache:
+# freed", "nothing to free" and "none" lines: keep their words.
+
+# Deletes the device's scratch/SnapshotCache.cachedb folders, or with dry 1 only counts
+# them. The chosen wallpaper (contents/, supplements/) and the store's sqlite files stay.
+# A folder counts only when it holds exactly PosterSnapshotCache.bundle with a cache.db,
+# so a new iOS layout is left alone and reported. Fails after a warning.
+prune_poster_cache() {  # udid dry
+  local udid=$1 dry=$2 store d kb=0 n=0 odd=0 left
+  if ! [[ "$udid" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]]; then
+    echo "Poster cache: skipped, \"$udid\" is not a device id."
+    return 0
+  fi
+  store="$DEVICES_DIR/$udid/data/Library/Application Support/PRBPosterExtensionDataStore"
+  if [ -L "$store" ] || [ ! -d "$store" ]; then
+    echo "Poster cache: none."
+    return 0
+  fi
+  # find does not follow links (-P), so a linked folder never matches -type d.
+  while IFS= read -r -d '' d; do
+    # Wallpapers that were never rendered keep an empty one (29 on one device).
+    [ -n "$(ls -A "$d")" ] || continue
+    if [ "$(ls -A "$d")" != "PosterSnapshotCache.bundle" ] ||
+      [ -L "$d/PosterSnapshotCache.bundle" ] ||
+      [ ! -f "$d/PosterSnapshotCache.bundle/cache.db" ]; then
+      odd=$((odd + 1))
+      continue
+    fi
+    kb=$((kb + $(/usr/bin/du -sk "$d" | cut -f1)))
+    n=$((n + 1))
+    [ "$dry" -eq 1 ] || /bin/rm -rf "$d" || odd=$((odd + 1))
+  done < <(/usr/bin/find "$store" -path '*/Extensions/*/versions/*/scratch/SnapshotCache.cachedb' \
+    -type d -prune -print0)
+
+  if [ "$dry" -eq 1 ]; then
+    echo "Poster cache: would free $((kb / 1024)) MB in $n folders."
+  elif [ "$n" -gt 0 ]; then
+    echo "Poster cache: freed $((kb / 1024)) MB in $n folders."
+  else
+    echo "Poster cache: nothing to free."
+  fi
+  if [ "$odd" -gt 0 ]; then
+    echo "WARNING: $odd poster cache folders were not recognised and stay (did the layout change?)."
+    [ "$dry" -eq 1 ] || return 1
+  fi
+  [ "$dry" -eq 0 ] || return 0
+  left=$(/usr/bin/du -sk "$store" | cut -f1)
+  if [ "$left" -gt "$POSTER_WARN_KB" ]; then
+    echo "WARNING: the poster store is still $((left / 1024)) MB after the prune."
+    return 1
+  fi
+}
+
+# Prunes only a device that is down: it reads Shutdown, has no launchd_sim, and no
+# xcodebuild runs that could boot it. The caller holds the lock and found no lease.
+prune_when_down() {  # udid dry
+  local found=0
+  if ! xcrun simctl list devices | grep -F "($1) (Shutdown)" >/dev/null; then
+    echo "Poster cache: kept, the device is not shut down."
+    return 0
+  fi
+  if [ -n "$(boot_age "$1")" ]; then
+    echo "Poster cache: kept, the device is still running."
+    return 0
+  fi
+  pgrep -x xcodebuild >/dev/null 2>&1 || found=$?
+  if [ "$found" -ne 1 ]; then
+    echo "Poster cache: kept, xcodebuild may be about to use the device."
+    return 0
+  fi
+  prune_poster_cache "$1" "$2"
+}
+
+# SECONDS in words: whole hours from one hour on, else minutes.
+ago() { if [ "$1" -ge 3600 ]; then echo "$(($1 / 3600)) h ago"; else echo "$(($1 / 60)) min ago"; fi; }
+
+cmd_idle_shutdown() {
+  local minutes=30 dry=0 bad=0 seen_minutes=0 a
+  for a in "$@"; do
+    case "$a" in
+      --dry-run) [ "$dry" -eq 0 ] || bad=1; dry=1 ;;
+      # Decimal, so 010 is ten minutes and not octal eight. At most a day.
+      [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9])
+        [ "$seen_minutes" -eq 0 ] || bad=1
+        seen_minutes=1
+        minutes=$((10#$a))
+        ;;
+      *) bad=1 ;;
+    esac
+  done
+  USAGE_ARGS="$*"
+  if [ "$bad" -eq 1 ] || [ "$minutes" -lt 1 ] || [ "$minutes" -gt 1440 ]; then
+    usage_error "usage: sim idle-shutdown [minutes, default 30] [--dry-run]"
+  fi
+  local limit=$((minutes * 60)) udid name age use
+  # Homebrew's coreutils gives run_limited its `timeout`.
+  login_path
+
+  # The lock, held through the shutdown, so no call can start in the middle of it.
+  # Never wait for it and never take a stale one: the next run tries again.
+  USAGE_OUTCOME=kept
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    echo "Kept: the simulator is running a call ($(cat "$LOCKDIR/owner" 2>/dev/null || echo "unknown holder"))."
+    return 0
+  fi
+  HAVE_LOCK=1
+  echo "${USER}@$(hostname -s) pid=$$ idle-shutdown" > "$LOCKDIR/owner" || true
+
+  # A lease that ran out with nobody calling since is logged here.
+  [ "$dry" -eq 1 ] || note_expired
+  # Any live lease or claim, this holder's too: `who` would not print free.
+  if lease_read; then
+    echo "Kept: held by $(lease_describe)"
+    return 0
+  fi
+  # A Safari stop left pending by a lease whose holder noticed its expiry itself.
+  [ "$dry" -eq 1 ] || stop_pending_safari
+  if ! udid=$(resolve_device 2>/dev/null); then
+    echo "Kept: $(resolve_device 2>&1 | awk 'NR == 1 { sub(/^ERROR: /, ""); print }')"
+    return 0
+  fi
+  name=$(xcrun simctl list devices | grep -F "($udid)" | sed -E 's/^ *//; s/ \([0-9A-F-]{36}\).*$//')
+  if ! xcrun simctl list devices | grep -F "($udid) (Booted)" >/dev/null; then
+    USAGE_OUTCOME=""
+    echo "Nothing to do: $name is not booted."
+    prune_when_down "$udid" "$dry" || exit 1
+    return 0
+  fi
+  # App tests boot and drive the device through xcodebuild, and can outlast their claim.
+  # Only pgrep's "no match" (1) lets it go on: a failed scan proves nothing.
+  local found=0
+  pgrep -x xcodebuild >/dev/null 2>&1 || found=$?
+  if [ "$found" -eq 0 ]; then
+    echo "Kept: xcodebuild is running, and a build or app tests may be using the device."
+    return 0
+  fi
+  if [ "$found" -ne 1 ]; then
+    echo "Kept: pgrep could not check for xcodebuild (exit $found)."
+    return 0
+  fi
+  # A boot that did not go through a wrapper leaves nothing in the usage log.
+  age=$(boot_age "$udid")
+  if [ -z "$age" ]; then
+    echo "Kept: cannot tell when $name booted."
+    return 0
+  fi
+  if [ "$age" -lt "$limit" ]; then
+    echo "Kept: $name booted $((age / 60)) min ago."
+    return 0
+  fi
+  use=$(last_use_age)
+  if [ -n "$use" ] && [ "$use" -lt "$limit" ]; then
+    echo "Kept: last used $((use / 60)) min ago."
+    return 0
+  fi
+
+  USAGE_OUTCOME=""
+  local why="booted $(ago "$age"), "
+  if [ -n "$use" ]; then why+="last used $(ago "$use")"; else why+="no use in the log"; fi
+  if [ "$dry" -eq 1 ]; then
+    echo "Would shut down: $name ($why)."
+    return 0
+  fi
+  local status=0
+  SIM_TIMEOUT="${SIM_TIMEOUT:-120}" run_limited xcrun simctl shutdown "$udid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    report_limit "simctl shutdown" "$status"
+    echo "ERROR: could not shut down $name (exit $status)." >&2
+    exit 1
+  fi
+  echo "Shut down: $name ($why). The next sim boot starts it."
+  prune_when_down "$udid" 0 || exit 1
+}
+
+case "${1:-}" in
+  run)        shift; cmd_run "$@" ;;
+  screenshot) shift; cmd_screenshot "$@" ;;
+  boot)       shift; cmd_boot "$@" ;;
+  openurl)    shift; cmd_openurl "$@" ;;
+  install)    shift; cmd_install "$@" ;;
+  ui)         shift; cmd_ui "$@" ;;
+  claim)      shift; cmd_claim "$@" ;;
+  release)    shift; cmd_release "$@" ;;
+  release-session) shift; cmd_release_session "$@" ;;
+  who)        shift; cmd_who "$@" ;;
+  stats)      shift; cmd_stats "$@" ;;
+  restore)    shift; cmd_restore "$@" ;;
+  shell)      shift; cmd_shell "$@" ;;
+  idle-shutdown) shift; cmd_idle_shutdown "$@" ;;
+  *)
+    USAGE_OUTCOME=usage
+    cat >&2 <<USAGE
+usage: sim <command>
+
+  boot [--restart]            boot the device (SIM_DEVICE, else the config's
+                              ios_device, else "device-tools", else the
+                              one booted device); --restart recovers failed taps.
+                              With ios_disabled_services in the config, the listed
+                              services (Siri, App Store, ...) stay off; --restart --all-services has them on until the
+                              next cold boot
+  run <script> [args...]      run a script from ios/scripts against the device;
+                              artifacts land in <holder>/.sim-artifacts/<run-id>/
+                              ({art} in an arg = this run's artifact dir)
+  screenshot [full|half|quarter|thumb]
+                              capture the current screen; prints the PNG path
+  openurl <url>               open a URL on the device and claim it for 10 minutes
+  install <app-path>          install a build and claim the device for 10 minutes;
+                              each later call from this holder renews the claim
+  ui appearance [light|dark]  read or set a device setting; a change takes the 10-minute
+  ui content_size [<size>]    lease. Put it back before you release
+  ui button lock [--duration <s>]
+                              press the lock button (--duration 0.05 wakes the device)
+  claim <minutes> "<reason>"  keep the device for a check with many calls or a wait
+  claim --keep <minutes> "<reason>"
+                              the same, for a check that must keep its state: without it,
+                              a holder that others wait for gives the device up after
+                              15 minutes, with 3 minutes' notice. Goes with --wait too
+  claim --wait <minutes> "<reason>"
+                              the same, but when another holder has the device, wait in
+                              line for it (2 hours at most). Never retry in a loop
+  release                     end this holder's lease, and stop Safari on the device
+  restore <own reason> <kind> <expires> <session> <reason>
+                              undo a claim made over this holder's own lease, with the
+                              fields from who --raw. For a script that claims
+                              for its own run
+  release-session <id> [--auto-only]
+                              end it only if that Claude session took it; with
+                              --auto-only, keep a claim (exit 4). For hooks
+  who [--raw]                 who holds the device, why, and until when, and who waits;
+                              --raw prints free, other, or this holder's lease
+  stats [days]                summary of the usage log (default 30 days)
+  idle-shutdown [minutes] [--dry-run]
+                              shut the device down when no call holds the lock, no
+                              lease is live, no xcodebuild runs, and nothing booted or
+                              used it for that long (default 30); then delete the
+                              wallpaper snapshot cache of a device that is down. Every
+                              10 minutes, from examples/sim-idle.plist
+  shell <command...>          run a command in the holder folder with the login PATH;
+                              not for device commands, it takes no lock (ui has the
+                              device settings)
+
+The holder is \$SIM_HOLDER, else the git top level of the working directory, else the
+working directory. Holder now: $HOLDER
+USAGE
+    exit 2
+    ;;
+esac

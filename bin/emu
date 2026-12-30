@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+#
+# Drive one Android emulator that every project and agent session shares. It runs on this
+# Mac, or over SSH on another one. With --phone first, drive the Android phone on this
+# Mac's USB. The app is always built here.
+#
+# Usage:
+#   emu setup                     install the emulator, or update it to the pinned versions
+#   emu boot                      start the emulator, or do nothing
+#   emu build [args]              build this project's app, install it, relaunch it
+#   emu install <apk>             install a build, and hold the device for 10 minutes
+#   emu launch [app/activity]     relaunch this project's app, or the one named
+#   emu ui [--all]                what is on screen, with positions in dp
+#   emu tap <label> [--index N]   tap by label; also --id TAG, or --at X,Y in dp
+#   emu type <text>               type into the focused field
+#   emu key <name>                back, home, enter, tab, del, ... (an Android keycode)
+#   emu scroll up|down|left|right show what is that way
+#   emu screenshot [full]         prints a local PNG path (half size unless full)
+#   emu adb <args>                anything else, such as `adb shell cmd uimode night yes`; over
+#                                 SSH, its file paths are on the device's Mac
+#   emu who                       who holds the device, and whether it runs
+#   emu claim <minutes> "<why>"   hold it for a check that waits
+#   emu release                   give it back: the last step of every check
+#   emu check                     fail now if a build could not be installed
+#   emu stop                      shut the emulator down
+#   emu --phone <command>         the same on the phone; it has no boot, stop or setup
+#
+# A project says how to build its app in a file named .device-tools at its root. One Mac's
+# facts go in ~/.config/device-tools/config. The README has the keys of both.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ANDROID="$(dirname "$(dirname "$SELF")")/android"
+
+die() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
+usage() { sed -n '8,26p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# --- Settings ------------------------------------------------------------------------------
+
+# Prints the value of KEY in FILE. The files are read as text and never run. A key that is
+# not known stops the call: a misspelled one could aim it at another device.
+setting() { # setting FILE KEY
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in "$2="*) printf '%s\n' "${line#*=}"; return ;; esac
+  done < "$1"
+}
+check_keys() { # check_keys FILE KNOWN...
+  local file=$1 line key
+  shift
+  [ -f "$file" ] && [ -r "$file" ] || die "cannot read $file" 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in '' | '#'*) continue ;; esac
+    key=${line%%=*}
+    [ "$key" != "$line" ] || die "not key=value in $file: $line" 2
+    case "$key" in ios_*) continue ;; esac  # sim reads these.
+    case " $* " in *" $key "*) ;; *) die "unknown key in $file: $key" 2 ;; esac
+  done < "$file"
+}
+
+CONFIG="${EMU_CONFIG:-$HOME/.config/device-tools/config}"
+HOSTS="" NAME="" PROTECTED=""
+# A dangling link is an error too: going on without the config could use another device.
+if [ -e "$CONFIG" ] || [ -L "$CONFIG" ] || [ -n "${EMU_CONFIG:-}" ]; then
+  check_keys "$CONFIG" android_host android_name android_protected
+  HOSTS=$(setting "$CONFIG" android_host)
+  NAME=$(setting "$CONFIG" android_name)
+  PROTECTED=$(setting "$CONFIG" android_protected)
+fi
+HOSTS=${EMU_HOST:-$HOSTS}
+[ "$HOSTS" != local ] || HOSTS=""
+# Every caller must agree on the name: it is the lock's folder and the emulator's own name.
+NAME=${EMU_NAME:-${NAME:-device-tools}}
+case "$NAME" in *[!A-Za-z0-9_-]* | -*) die "not a plain name: $NAME" 2 ;; esac
+# A project can protect more apps, never fewer.
+PROTECTED="$PROTECTED ${EMU_PROTECTED:-}"
+# One that is no app id, such as a list with commas, would protect nothing and say nothing.
+set -f
+for id in $PROTECTED; do
+  [[ "$id" =~ ^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$ ]] \
+    || die "android_protected takes app ids with spaces between them, not: $id" 2
+done
+set +f
+
+# The checkout or worktree is the holder, so a session and its subagents share a lease.
+ROOT="${EMU_HOLDER:-$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)}"
+ROOT=$(cd "$ROOT" 2>/dev/null && pwd -P) || die "EMU_HOLDER is not a folder: ${EMU_HOLDER:-}" 2
+OWNER="$(hostname -s):$ROOT"
+
+APP="" ACTIVITY="" BUILD="" APK=""
+project() {
+  local file="$ROOT/.device-tools"
+  [ -e "$file" ] || die "no $file, which says how to build and start this app. See the README." 2
+  check_keys "$file" android_app android_activity android_build android_apk
+  APP=$(setting "$file" android_app)
+  ACTIVITY=$(setting "$file" android_activity)
+  BUILD=$(setting "$file" android_build)
+  APK=$(setting "$file" android_apk)
+  [ -n "$APP" ] && [ -n "$ACTIVITY" ] || die "$file needs android_app and android_activity" 2
+}
+
+# --- The device's Mac ------------------------------------------------------------------------
+
+TARGET=emulator
+[ "${1:-}" != --phone ] || { TARGET=phone; shift; }
+
+# One SSH connection, kept open for a minute, so a tap does not pay for a new login.
+SSH=(ssh -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/device-tools-%C")
+HOST=""
+
+pick_host() {
+  local h
+  [ "$TARGET" = emulator ] && [ -n "$HOSTS" ] || return 0
+  for h in $HOSTS; do
+    if "${SSH[@]}" -n -o ConnectTimeout=5 "$h" true 2>/dev/null; then HOST=$h; return; fi
+  done
+  die "cannot reach the emulator's Mac over SSH as: $HOSTS"
+}
+
+# Runs a command line in the home folder of the Mac that has the device. On this Mac,
+# `emu adb` still finds files from the caller's own folder.
+there() {
+  if [ -z "$HOST" ]; then (export EMU_CWD="$PWD"; cd && bash -c "$1"); else "${SSH[@]}" "$HOST" "$1"; fi
+}
+
+# Each argument in single quotes, which bash and zsh read alike. printf %q leaves a leading ~
+# or = bare, and the shell there would expand it.
+quoted() {
+  local a
+  for a in "$@"; do printf "'%s' " "${a//\'/$QUOTE}"; done
+}
+QUOTE="'\\''"
+
+at() {
+  there "bash -s -- $(quoted "$NAME" "$PROTECTED" "$TARGET" "$OWNER" "$@")" < "$ANDROID/host.sh"
+}
+
+# --- Commands --------------------------------------------------------------------------------
+
+install_apk() {
+  [ -f "$1" ] || die "no such file: $1" 2
+  local name="upload-$$-$RANDOM.apk"
+  at check
+  there "cat > $NAME-$TARGET/$name" < "$1"
+  at install "$name"
+}
+
+build() {
+  local sdk
+  project
+  [ -n "$BUILD" ] && [ -n "$APK" ] || die "$ROOT/.device-tools needs android_build and android_apk" 2
+  at check
+  if [ -z "${ANDROID_HOME:-}" ]; then
+    for sdk in "$HOME/Library/Android/sdk" /opt/homebrew/share/android-commandlinetools; do
+      [ ! -d "$sdk/platforms" ] || { export ANDROID_HOME=$sdk; break; }
+    done
+  fi
+  (cd "$ROOT" && bash -c "$BUILD \"\$@\"" build "$@")
+  case "$APK" in /*) ;; *) APK="$ROOT/$APK" ;; esac
+  install_apk "$APK"
+  at launch "$APP" "$APP/$ACTIVITY"
+}
+
+launch() {
+  if [ $# -eq 0 ]; then project; at launch "$APP" "$APP/$ACTIVITY"; return; fi
+  [[ "$1" == ?*/?* ]] || die "usage: emu launch [app/activity]" 2
+  at launch "${1%%/*}" "$1"
+}
+
+screenshot() {
+  local dir="$ROOT/.sim-artifacts/android" png
+  case "${1:-half}" in half | full) ;; *) usage ;; esac
+  mkdir -p "$dir"
+  # Keeps the pictures out of the project's git, whatever its own .gitignore says.
+  [ -e "$ROOT/.sim-artifacts/.gitignore" ] || echo '*' > "$ROOT/.sim-artifacts/.gitignore"
+  png="$dir/$(date +%Y%m%d-%H%M%S)-$$.png"
+  at screenshot > "$png" || { local status=$?; rm -f "$png"; return "$status"; }
+  [ "${1:-half}" = full ] || sips -Z 1200 "$png" > /dev/null
+  echo "$png"
+}
+
+# ui.py reads the screen on stdin, and for a tap prints the point in pixels.
+tap() {
+  local screen point
+  if [ "${1:-}" = --at ]; then at tap_at "${2:-}"; return; fi
+  screen=$(at dump)
+  point=$(python3 -I "$ANDROID/ui.py" tap "$@" <<< "$screen")
+  echo "${point#* * }"
+  # shellcheck disable=SC2086
+  set -- $point
+  at input tap "$1" "$2"
+}
+
+ui() {
+  local screen
+  screen=$(at dump)
+  python3 -I "$ANDROID/ui.py" list "$@" <<< "$screen"
+}
+
+scroll() {
+  # The finger moves the other way, inside the middle of the screen.
+  case "${1:-}" in
+    down) at input swipe 540 1600 540 800 300 ;;
+    up) at input swipe 540 800 540 1600 300 ;;
+    right) at input swipe 850 1200 230 1200 300 ;;
+    left) at input swipe 230 1200 850 1200 300 ;;
+    *) usage ;;
+  esac
+}
+
+# `input text` takes ASCII only, reads %s as a space, and passes through the device's shell.
+type_text() {
+  [ $# -eq 1 ] && [ -n "$1" ] || usage
+  # grep checks one line at a time, so it never sees a line break.
+  if [[ "$1" == *$'\n'* ]] || LC_ALL=C grep -q '[^ -~]' <<< "$1"; then
+    die "this can type only plain ASCII on one line" 2
+  fi
+  local text
+  text=$(printf '%q' "${1// /%s}")
+  case "$text" in '~'*) text="\\$text" ;; esac  # bash 3.2 leaves it bare, and the device expands it.
+  at input text "$text"
+}
+
+command=${1:-}
+[ $# -eq 0 ] || shift
+case "$command" in
+  build | install | launch | ui | tap | type | key | scroll | screenshot | adb) ;;
+  who | claim | release | check) ;;
+  boot | stop | setup) [ "$TARGET" = emulator ] || usage ;;
+  *) usage ;;
+esac
+pick_host
+case "$command" in
+  build) build "$@" ;;
+  install) install_apk "${1:?usage: emu install <apk>}" ;;
+  launch) launch "$@" ;;
+  ui) ui "$@" ;;
+  tap) tap "$@" ;;
+  type) type_text "$@" ;;
+  key) at input keyevent "KEYCODE_$(tr '[:lower:]' '[:upper:]' <<< "${1:?usage: emu key <name>}")" ;;
+  scroll) scroll "$@" ;;
+  screenshot) screenshot "$@" ;;
+  *) at "$command" "$@" ;;
+esac
