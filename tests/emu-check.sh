@@ -55,6 +55,10 @@ fake pgrep <<'SH2'
 #!/bin/bash
 [ -e "$S/running" ]
 SH2
+fake ioreg <<'SH2'
+#!/bin/bash
+cat "$S/usb" 2>/dev/null
+SH2
 printf '#!/bin/bash\n:\n' | tee "$WORK/bin/pkill" "$WORK/bin/sips" > /dev/null
 printf '#!/bin/bash\nexec /bin/sleep 0.05\n' > "$WORK/bin/sleep"
 chmod +x "$WORK/bin/"*
@@ -79,7 +83,7 @@ case "$*" in
   *mWakefulness*) echo "mWakefulness=$(cat "$S/wake" 2>/dev/null || echo Awake)"; echo "isKeyguardShowing=$([ -e "$S/locked" ] && echo true || echo false)" ;;
   *"locksettings get-disabled") [ -e "$S/locked" ] && echo false || echo true ;;
   *KEYCODE_WAKEUP) echo Awake > "$S/wake" ;;
-  push*) cat "$2" > "$S/pushed" || exit 1 ;;
+  push*) cat "$2" > "$S/pushed" && echo "${2##*/} $3" > "$S/pushed-as" || exit 1 ;;
   install*) [ ! -e "$S/no-install" ] || { echo "Failure"; exit 1; }; cp "${!#}" "$S/installed.apk" ;;
   *"am start"*) [ -e "$S/no-start" ] && echo "Error: no such activity" || printf 'Status: ok\nLaunchState: COLD\nTotalTime: 321\n' ;;
   *"uiautomator dump"*) cat "$S/screen.xml" ;;
@@ -223,9 +227,50 @@ one release > /dev/null
 check "claim" 0 "^Claimed: .*/one \(dark mode\), 30 min left" one claim 30 "dark mode"
 check "a shorter claim does not shorten it" 0 "30 min left" one claim 5 again
 check "no reason" 2 "usage: emu claim" one claim 5
+check "--help" 2 "usage: emu claim \[--wait\]" one claim --help
+check "a wait checks its words before it waits" 2 "usage: emu claim" one claim --wait 5
 check "too long" 2 "usage: emu claim" one claim 999 why
 printf '1\nx\nold\n' > "$B/lease"
 check "a lease ends by itself" 0 "^free" two who
+
+# --- The line ----------------------------------------------------------------------------------------
+Q="$B/queue"
+until_true() { for _ in $(seq 100); do "$@" && return; /bin/sleep 0.1; done; return 1; }
+waiting() { [ "$(find "$Q" -type f -name '[0-9]*' | wc -l)" -eq "$1" ]; }
+mkdir -p "$WORK/three"
+three() { (cd "$WORK/three" && bash "$ROOT/bin/emu" "$@" < /dev/null); }
+check "a wait for a free emulator claims it at once" 0 "^Claimed: .*/one \(now\), 5 min left" one claim --wait 5 now
+ok "  and leaves the line" waiting 0
+check "a refusal says how to wait" 3 'emu claim --wait <minutes>' two ui
+check "a wait gives up at its limit" 3 "number 1 in line. Held by .*/one" env -C "$WORK/two" EMU_WAIT_SECONDS=0 bash "$ROOT/bin/emu" claim --wait 5 short
+ok "  and leaves the line" waiting 0
+two claim --wait 5 second > "$S/two.out" 2>&1 & w2=$!
+until_true waiting 1; /bin/sleep 1.1  # Arrivals count in seconds.
+three claim --wait 5 third > "$S/three.out" 2>&1 & w3=$!
+until_true waiting 2; until_true grep -q "number 2 in line" "$S/three.out"
+ok "two wait, and the later one is second" grep -q "number 2 in line" "$S/three.out"
+one release > /dev/null
+wait "$w2"; ok "the first to come gets it" grep -q '^Claimed: .*/two (second)' "$S/two.out"
+ok "  while the next one still waits" kill -0 "$w3"
+check "the last holder cannot take it back first" 3 "holds the emulator: .*/two" one claim 5 again
+two release > /dev/null
+wait "$w3"; ok "then the next one" grep -q '^Claimed: .*/three (third)' "$S/three.out"
+three release > /dev/null
+ok "  and the line is empty" waiting 0
+printf '%s\nits turn\n' "other-mac:/a/tree" > "$Q/1000-other"
+check "a free emulator is kept for the next in line" 3 "next in line for the emulator: other-mac:/a/tree \(its turn\)" one ui
+check "  a release is not refused" 0 "^Released" one release
+touch -t 202001010000 "$Q/1000-other"
+check "  a waiter that stopped calling is passed over" 0 "Save" one ui
+rm "$Q/1000-other"
+one claim 5 here > /dev/null
+# exec, so that $! is the waiter itself and the signal goes nowhere else.
+(cd "$WORK/two" && exec bash "$ROOT/bin/emu" claim --wait 5 stopped) < /dev/null > /dev/null 2>&1 & stopped=$!
+until_true waiting 1
+kill "$stopped"; wait "$stopped" 2> /dev/null
+ok "a wait that is stopped leaves the line" until_true waiting 0
+check "a wait by the holder extends its claim" 0 "15 min left" one claim --wait 15 more
+one release > /dev/null
 
 # --- The screen --------------------------------------------------------------------------------------
 check "ui in dp" 0 '^38,76 76x38 +Button "Save" #save tap' one ui
@@ -238,6 +283,8 @@ ok "  the second" did "shell input tap 200 650"
 check "a disabled button" 1 "is disabled" one tap send
 check "plain text" 1 "is plain text" one tap "a title"
 check "not there" 1 "is not on screen. Scroll, or run: emu ui" one tap nothing
+check "  and says what is" 1 '^  38,76 76x38 +Button "Save" #save tap' one tap nothing
+check "  and where" 1 "^com.example.app.*, to tap:" one tap nothing
 check "tap at a point in dp" 0 "^Tapped 10,20" one tap --at 10,20
 ok "  scaled by the density in force" did "shell input tap 20 40"
 check "a bad point" 2 "usage: emu tap --at" one tap --at "1;reboot"
@@ -247,6 +294,12 @@ one type "~" > /dev/null; ok "  a tilde too" did 'shell input text \~'
 one type "=5" > /dev/null; ok "  and an equals sign" did 'shell input text =5'
 echo "a file" > "$WORK/one/f.txt"; one adb push f.txt /sdcard/ > /dev/null
 ok "adb finds a file in the caller's folder" grep -q "a file" "$S/pushed"
+check "push" 0 "" one push f.txt /sdcard/Download/
+ok "  the file" grep -q "a file" "$S/pushed"
+ok "  under its own name" grep -Fxq "f.txt /sdcard/Download/" "$S/pushed-as"
+ok "  leaves nothing behind" [ -z "$(find "$B" -name "upload-*")" ]
+check "push without a path" 2 "usage: emu push" one push f.txt
+check "push of no file" 2 "no such file" one push nothing.txt /sdcard/
 check "adb cannot be aimed at another device" 2 "emu picks the device" one adb -s PIXEL1 uninstall com.example.app
 check "type refuses what the device cannot take" 2 "plain ASCII" one type "é"
 one key back; ok "key" did "shell input keyevent KEYCODE_BACK"
@@ -258,7 +311,18 @@ check "the emulator's data can be cleared" 0 "" one adb shell pm clear com.examp
 
 # --- The phone -----------------------------------------------------------------------------------------
 echo "android_protected=com.example.real com.example.app" > "$CONF"
-check "no phone" 1 "need one phone" one --phone ui
+check "no phone" 1 "need one phone.*plug it in" one --phone ui
+printf '  | "bInterfaceClass" = 6\n  | "bInterfaceSubClass" = 1\n' > "$S/usb"
+check "  one with debugging off" 1 "need one phone.*USB debugging off" one --phone ui
+printf '  | "bInterfaceClass" = 255\n  | "bInterfaceSubClass" = 66\n' > "$S/usb"
+check "  one that adb lost" 1 "need one phone.*unplug it" one --phone ui
+echo "PIXEL1 unauthorized usb:1-1" > "$S/devices"
+check "  one that does not trust this Mac" 1 "PIXEL1 unauthorized" one --phone ui
+mkdir -p "$HOME/device-tools-phone"
+printf '%s\n%s:%s\nold\n' $(($(date +%s) + 60)) "$(hostname -s)" "$(cd "$WORK/one" && pwd -P)" > "$HOME/device-tools-phone/lease"
+one --phone ui > /dev/null 2>&1
+ok "  and calls to it do not renew the lease" [ "$(head -1 "$HOME/device-tools-phone/lease")" -le $(($(date +%s) + 60)) ]
+rm "$HOME/device-tools-phone/lease"
 echo "PIXEL1 device usb:1-1 model:Pixel" > "$S/devices"
 check "the phone" 0 "Save" one --phone ui
 check "  has no boot" 2 "emu boot" one --phone boot
@@ -304,9 +368,20 @@ ok "  under the config's name" [ -f "$S/far/shared-emulator/lease" ]
 cp -R "$B/sdk" "$S/far/shared-emulator/"; echo shared > "$S/running"
 check "a build made here goes there" 0 "TotalTime" one build
 ok "  whole" grep -Fxq "apk debug" "$S/installed.apk"
+echo "far file" > "$WORK/one/it's far.txt"
+check "  so does a pushed file" 0 "" one push "it's far.txt" /sdcard/
+ok "    whole, under its own name" grep -Fxq "it's far.txt /sdcard/" "$S/pushed-as"
+ok "    from there" grep -Fxq "far file" "$S/pushed"
 one type "=5 ~x don't" > /dev/null
 ok "  and text the shell there would change" did "shell input text =5%s~x%sdon\\'t"
 check "  in a claim's reason too" 0 "\\(=dark ~ \\\$HOME\\)" one claim 6 '=dark ~ $HOME'
+two claim --wait 5 "over SSH" > "$S/far.out" 2>&1 & far=$!
+until_true grep -q "number 1 in line" "$S/far.out"
+rm "$S/host-up"; /bin/sleep 0.5
+ok "a wait lives through a network that drops" kill -0 "$far"
+echo away-mac > "$S/host-up"; one release > /dev/null
+wait "$far"; ok "  and gets its turn after" grep -q '^Claimed: .*/two (over SSH)' "$S/far.out"
+two release > /dev/null
 echo device-tools > "$S/running"
 check "EMU_HOST=local is this Mac" 0 "running" env EMU_HOST=local EMU_NAME=device-tools bash "$ROOT/bin/emu" who
 echo 'android_hots=x' > "$CONF"

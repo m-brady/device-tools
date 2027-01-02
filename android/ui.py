@@ -89,11 +89,19 @@ def find(screen, label, tag):
     return whole or [e for e in screen.elements if any(want in t for t in labels(e))]
 
 
+def tappable(screen, limit=25):
+    """What a missed tap could have meant, so the caller need not read the screen again."""
+    shown = [e.describe() for e in screen.elements if e.clickable and (e.inside or e.id)]
+    more = [f"  and {len(shown) - limit} more"] if len(shown) > limit else []
+    head = f"{', '.join(screen.packages)}{', keyboard up' if screen.keyboard else ''}, to tap:"
+    return "\n".join([head, *(f"  {line}" for line in shown[:limit]), *more])
+
+
 def tap_point(screen, args):
     name = f"#{args.id}" if args.id else f'"{args.label}"'
     found = find(screen, args.label, args.id)
     if not found:
-        sys.exit(f"ERROR: {name} is not on screen. Scroll, or run: emu ui")
+        sys.exit(f"ERROR: {name} is not on screen. Scroll, or run: emu ui\n{tappable(screen)}")
     live = [e for e in found if e.target] if not args.force else found
     if not live:
         sys.exit(f"ERROR: {name} is plain text, so a tap does nothing. --force taps it anyway.")

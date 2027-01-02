@@ -16,10 +16,13 @@
 #   emu key <name>                back, home, enter, tab, del, ... (an Android keycode)
 #   emu scroll up|down|left|right show what is that way
 #   emu screenshot [full]         prints a local PNG path (half size unless full)
+#   emu push <file> <path>        copy a file from this Mac to a path on the device
 #   emu adb <args>                anything else, such as `adb shell cmd uimode night yes`; over
 #                                 SSH, its file paths are on the device's Mac
 #   emu who                       who holds the device, and whether it runs
 #   emu claim <minutes> "<why>"   hold it for a check that waits
+#   emu claim --wait <minutes> "<why>"   the same, but wait in line while another holds it: run
+#                                 it as a background command, which exits 0 once it is yours
 #   emu release                   give it back: the last step of every check
 #   emu check                     fail now if a build could not be installed
 #   emu stop                      shut the emulator down
@@ -33,7 +36,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 ANDROID="$(dirname "$(dirname "$SELF")")/android"
 
 die() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
-usage() { sed -n '8,26p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '8,29p' "$SELF" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # --- Settings ------------------------------------------------------------------------------
 
@@ -147,6 +150,43 @@ install_apk() {
   at install "$name"
 }
 
+push() {
+  [ $# -eq 2 ] && [ -n "$2" ] || die "usage: emu push <file> <path on the device>" 2
+  [ -f "$1" ] || die "no such file: $1" 2
+  local dir="upload-$$-$RANDOM" name
+  name=$(basename "$1")
+  at check
+  there "mkdir $NAME-$TARGET/$dir && cat > $NAME-$TARGET/$dir/$(quoted "$name")" < "$1"
+  at push "$dir" "$name" "$2"
+}
+
+# Waits on this side, one short call at a time, so nothing hangs on the device's Mac when this
+# one sleeps or its network drops (ssh's 255).
+claim() {
+  [ "${1:-}" = --wait ] || { at claim "$@"; return; }
+  shift
+  local out status told="" end=$((SECONDS + ${EMU_WAIT_SECONDS:-7200}))
+  WAITER="$(hostname -s | tr -cd 'A-Za-z0-9-')-$$-$RANDOM"  # Global, for the trap.
+  trap 'at leave "$WAITER" 2>/dev/null || true' EXIT
+  trap 'exit 143' INT TERM HUP
+  while :; do
+    status=0
+    out=$(at wait "$WAITER" "$@" 2>&1) || status=$?
+    case "$status" in
+      0) echo "$out"; trap - EXIT; return ;;
+      3) [ -n "$told" ] || { echo "$out" >&2; told=1; } ;;
+      255) ;;
+      *) echo "$out" >&2; exit "$status" ;;
+    esac
+    if [ "$SECONDS" -ge "$end" ]; then
+      echo "ERROR: gave up waiting. $out" >&2
+      exit 3
+    fi
+    sleep 10 > /dev/null 2>&1 &
+    wait $!
+  done
+}
+
 build() {
   local sdk
   project
@@ -226,7 +266,7 @@ type_text() {
 command=${1:-}
 [ $# -eq 0 ] || shift
 case "$command" in
-  build | install | launch | ui | tap | type | key | scroll | screenshot | adb) ;;
+  build | install | push | launch | ui | tap | type | key | scroll | screenshot | adb) ;;
   who | claim | release | check) ;;
   boot | stop | setup) [ "$TARGET" = emulator ] || usage ;;
   *) usage ;;
@@ -235,6 +275,8 @@ pick_host
 case "$command" in
   build) build "$@" ;;
   install) install_apk "${1:?usage: emu install <apk>}" ;;
+  push) push "$@" ;;
+  claim) claim "$@" ;;
   launch) launch "$@" ;;
   ui) ui "$@" ;;
   tap) tap "$@" ;;
