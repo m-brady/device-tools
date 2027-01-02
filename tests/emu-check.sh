@@ -271,6 +271,13 @@ kill "$stopped"; wait "$stopped" 2> /dev/null
 ok "a wait that is stopped leaves the line" until_true waiting 0
 check "a wait by the holder extends its claim" 0 "15 min left" one claim --wait 15 more
 one release > /dev/null
+/usr/bin/lockf -s "$B/lock" /bin/sleep 7 & holder=$!
+/bin/sleep 0.2
+two claim --wait 5 busy > "$S/busy.out" 2>&1 & w2=$!
+until_true grep -q "busy with another call" "$S/busy.out"
+ok "a wait goes on while another call has the lock" kill -0 "$w2"
+wait "$holder"; wait "$w2"; ok "  and gets its turn after" grep -q '^Claimed: .*/two (busy)' "$S/busy.out"
+two release > /dev/null
 
 # --- The screen --------------------------------------------------------------------------------------
 check "ui in dp" 0 '^38,76 76x38 +Button "Save" #save tap' one ui
@@ -298,6 +305,8 @@ check "push" 0 "" one push f.txt /sdcard/Download/
 ok "  the file" grep -q "a file" "$S/pushed"
 ok "  under its own name" grep -Fxq "f.txt /sdcard/Download/" "$S/pushed-as"
 ok "  leaves nothing behind" [ -z "$(find "$B" -name "upload-*")" ]
+mkdir "$B/upload-old"; touch -t 202001010000 "$B/upload-old"; one push f.txt /sdcard/ > /dev/null
+ok "  nor what an earlier one left" [ ! -e "$B/upload-old" ]
 check "push without a path" 2 "usage: emu push" one push f.txt
 check "push of no file" 2 "no such file" one push nothing.txt /sdcard/
 check "adb cannot be aimed at another device" 2 "emu picks the device" one adb -s PIXEL1 uninstall com.example.app
@@ -313,7 +322,7 @@ check "the emulator's data can be cleared" 0 "" one adb shell pm clear com.examp
 echo "android_protected=com.example.real com.example.app" > "$CONF"
 check "no phone" 1 "need one phone.*plug it in" one --phone ui
 printf '  | "bInterfaceClass" = 6\n  | "bInterfaceSubClass" = 1\n' > "$S/usb"
-check "  one with debugging off" 1 "need one phone.*USB debugging off" one --phone ui
+check "  one with debugging off" 1 "need one phone.*turn on USB debugging, in" one --phone ui
 printf '  | "bInterfaceClass" = 255\n  | "bInterfaceSubClass" = 66\n' > "$S/usb"
 check "  one that adb lost" 1 "need one phone.*unplug it" one --phone ui
 echo "PIXEL1 unauthorized usb:1-1" > "$S/devices"

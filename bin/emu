@@ -109,15 +109,17 @@ project() {
 TARGET=emulator
 [ "${1:-}" != --phone ] || { TARGET=phone; shift; }
 
-# One SSH connection, kept open for a minute, so a tap does not pay for a new login.
-SSH=(ssh -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/device-tools-%C")
+# One SSH connection, kept open for a minute, so a tap does not pay for a new login. One that
+# died with the network ends within 45 s, so that a wait can go on with a new one.
+SSH=(ssh -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/device-tools-%C"
+  -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 HOST=""
 
 pick_host() {
   local h
   [ "$TARGET" = emulator ] && [ -n "$HOSTS" ] || return 0
   for h in $HOSTS; do
-    if "${SSH[@]}" -n -o ConnectTimeout=5 "$h" true 2>/dev/null; then HOST=$h; return; fi
+    if "${SSH[@]}" -n "$h" true 2>/dev/null; then HOST=$h; return; fi
   done
   die "cannot reach the emulator's Mac over SSH as: $HOSTS"
 }

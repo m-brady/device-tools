@@ -63,14 +63,15 @@ die() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
 
 lock() {
   exec 9>"$BASE/lock"
-  /usr/bin/lockf -s -t "${EMU_LOCK_WAIT:-30}" 9 || die "the $TARGET is busy with another call. Retry in a moment."
+  /usr/bin/lockf -s -t "${EMU_LOCK_WAIT:-30}" 9 \
+    || die "the $TARGET is busy with another call. Retry in a moment." "${LOCK_EXIT:-1}"
 }
 
 # Sets L_OWNER, L_EXPIRES and L_REASON. Fails when no lease is live.
 lease_read() {
   L_OWNER="" L_EXPIRES=0 L_REASON=""
   [ -f "$LEASE" ] || return 1
-  { read -r L_EXPIRES; read -r L_OWNER; read -r L_REASON; } < "$LEASE" || return 1
+  { read -r L_EXPIRES; read -r L_OWNER; read -r L_REASON; } 2>/dev/null < "$LEASE" || return 1
   [ "$L_EXPIRES" -gt "$(date +%s)" ]
 }
 
@@ -85,9 +86,10 @@ lease_describe() {
 
 # The tickets of those who wait with `claim --wait`, first come first. Each is a file named
 # <arrival>-<id>, with the owner and the reason, and its waiter touches it at every call.
-tickets() {
-  [ ! -d "$QUEUE" ] || /usr/bin/find "$QUEUE" -type f -name '[0-9]*' -mtime "-${TICKET_SECONDS}s" | sort
-}
+tickets() { in_queue -name '[0-9]*' -mtime "-${TICKET_SECONDS}s" | sort; }
+
+# find fails when a file goes while it looks, as tickets do without the lock.
+in_queue() { /usr/bin/find "$QUEUE" -type f "$@" 2>/dev/null || true; }
 
 # Refuses when another worktree holds the device, or is next in line for a free one. Keeps
 # this worktree's lease alive.
@@ -150,7 +152,7 @@ $listed"
     usb=$(ioreg -r -c IOUSBHostInterface -l -w0 9>&- 2>/dev/null || true)
     case "$usb" in
       *'"bInterfaceSubClass" = 66'*) why="One is plugged in and offers debugging, but adb lost it. Ask its owner to unplug it and plug it back in." ;;
-      *'"bInterfaceClass" = 6'$'\n'*) why="One is plugged in with USB debugging off. Ask its owner to turn it on, in Developer options." ;;
+      *'"bInterfaceClass" = 6'$'\n'*) why="Something on USB shares files but offers no debugging. If it is the phone, ask its owner to turn on USB debugging, in Developer options." ;;
       *) why="This Mac sees no phone that shares data over USB. Ask its owner to plug it in, with USB debugging on." ;;
     esac
   fi
@@ -347,10 +349,10 @@ cmd_wait() {
   shift
   claim_usage "$@"
   mkdir -p "$QUEUE"
-  /usr/bin/find "$QUEUE" -type f -mmin +60 -delete
-  ticket=$(/usr/bin/find "$QUEUE" -type f -name "[0-9]*-$id" | sed -n 1p)
+  in_queue -mmin +60 -delete
+  ticket=$(in_queue -name "[0-9]*-$id" | sed -n 1p)
   if [ -n "$ticket" ]; then
-    touch "$ticket"
+    touch -c "$ticket"  # Never an empty one in place of one that just went: it would have no owner.
   else
     ticket="$QUEUE/$(date +%s)-$id"
     printf '%s\n%s\n' "$OWNER" "$(printf '%s' "$2" | tr '\n' ' ')" > "$QUEUE/.$id"
@@ -358,17 +360,17 @@ cmd_wait() {
   fi
   # Looks before it takes the lock, so that waiters do not hold up the holder's own calls.
   if lease_read && [ "$L_OWNER" != "$OWNER" ]; then
-    place=$(tickets | grep -nFx "$ticket" | cut -d: -f1)
+    place=$(tickets | grep -nFx "$ticket" | cut -d: -f1 || true)
     echo "Waiting for the $TARGET, number $place in line. Held by $(lease_describe)"
     exit 3
   fi
-  exec 9>"$BASE/lock"
-  /usr/bin/lockf -s -t 5 9 || { echo "Waiting for the $TARGET: another call is using it."; exit 3; }
+  # A busy lock is one more reason to wait.
+  EMU_LOCK_WAIT=5 LOCK_EXIT=3
   cmd_claim "$@"
   rm -f "$ticket"
 }
 
-cmd_leave() { [ ! -d "$QUEUE" ] || /usr/bin/find "$QUEUE" -type f -name "*$1" -delete; }
+cmd_leave() { in_queue -name "*$1" -delete; }
 
 cmd_release() {
   lock
@@ -402,6 +404,8 @@ cmd_push() {
   UPLOAD="$BASE/$1"  # Global, as in cmd_install.
   trap 'rm -rf "$UPLOAD"' EXIT
   device
+  # An upload cut off halfway never reaches the trap.
+  find "$BASE" -maxdepth 1 -type d -name 'upload-*' -mmin +60 -exec rm -rf {} +
   adb push "$UPLOAD/$2" "$3" || status=$?
   return "$status"
 }
