@@ -29,9 +29,12 @@ else
 fi
 ADB="$ANDROID_HOME/platform-tools/adb"
 LEASE="$BASE/lease"
+QUEUE="$BASE/queue"
 AUTO_LEASE_SECONDS=600
 MAX_CLAIM_MINUTES=180
 IDLE_STOP_SECONDS=7200
+# A waiter calls every 10 s. One that has not called for this long is gone.
+TICKET_SECONDS=60
 
 # Pinned: archive, SHA-1 from Google's repository XML, folder it unpacks to, its parent.
 # The emulator and its image are for this Mac's own processor. sysctl knows it even under
@@ -60,14 +63,15 @@ die() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
 
 lock() {
   exec 9>"$BASE/lock"
-  /usr/bin/lockf -s -t "${EMU_LOCK_WAIT:-30}" 9 || die "the $TARGET is busy with another call. Retry in a moment."
+  /usr/bin/lockf -s -t "${EMU_LOCK_WAIT:-30}" 9 \
+    || die "the $TARGET is busy with another call. Retry in a moment." "${LOCK_EXIT:-1}"
 }
 
 # Sets L_OWNER, L_EXPIRES and L_REASON. Fails when no lease is live.
 lease_read() {
   L_OWNER="" L_EXPIRES=0 L_REASON=""
   [ -f "$LEASE" ] || return 1
-  { read -r L_EXPIRES; read -r L_OWNER; read -r L_REASON; } < "$LEASE" || return 1
+  { read -r L_EXPIRES; read -r L_OWNER; read -r L_REASON; } 2>/dev/null < "$LEASE" || return 1
   [ "$L_EXPIRES" -gt "$(date +%s)" ]
 }
 
@@ -80,12 +84,32 @@ lease_describe() {
   echo "$L_OWNER ($L_REASON), $(((L_EXPIRES - $(date +%s) + 59) / 60)) min left"
 }
 
-# Refuses when another worktree holds the emulator. Keeps this worktree's lease alive.
+# The tickets of those who wait with `claim --wait`, first come first. Each is a file named
+# <arrival>-<id>, with the owner and the reason, and its waiter touches it at every call.
+tickets() { in_queue -name '[0-9]*' -mtime "-${TICKET_SECONDS}s" | sort; }
+
+# find fails when a file goes while it looks, as tickets do without the lock.
+in_queue() { /usr/bin/find "$QUEUE" -type f "$@" 2>/dev/null || true; }
+
+# Refuses when another worktree holds the device, or is next in line for a free one. Keeps
+# this worktree's lease alive.
 guard() {
-  lease_read || return 0
+  local first owner want flag="" advice
+  [ "$TARGET" != phone ] || flag="--phone "
+  advice="Do not work around it. Wait in line, as a background command:
+  emu ${flag}claim --wait <minutes> \"<reason>\""
+  if ! lease_read; then
+    first=$(tickets | sed -n 1p)
+    # A ticket can go between the two reads: its waiter has the lease now, or gave up.
+    [ -n "$first" ] && owner=$(sed -n 1p "$first" 2>/dev/null) || return 0
+    [ "$owner" = "$OWNER" ] \
+      || die "another worktree is next in line for the $TARGET: $owner ($(sed -n 2p "$first" 2>/dev/null))
+$advice" 3
+    return 0
+  fi
   [ "$L_OWNER" = "$OWNER" ] || die "another worktree holds the $TARGET: $(lease_describe)
-Do not work around it. Retry after it expires, or ask the person you work for." 3
-  local want=$(($(date +%s) + AUTO_LEASE_SECONDS))
+$advice" 3
+  want=$(($(date +%s) + AUTO_LEASE_SECONDS))
   [ "$L_EXPIRES" -ge "$want" ] || lease_write "$want" "$L_REASON"
 }
 
@@ -110,12 +134,29 @@ is_ours() {
 device() {
   [ -x "$ADB" ] || [ "$TARGET" != phone ] || die "no adb on this Mac. Install the Android SDK, or run: emu setup"
   lock
+  # Before the lease, so that calls to a phone that is not there do not keep it held.
+  [ "$TARGET" != phone ] || is_ours || no_phone
   guard
-  if ! is_ours; then
-    [ "$TARGET" = phone ] || die "the emulator is not running. Run: emu boot"
-    die "need one phone on this Mac's USB that allows debugging. $("$ADB" devices -l 9>&-)"
-  fi
+  [ "$TARGET" = phone ] || is_ours || die "the emulator is not running. Run: emu boot"
   touch "$BASE/used"
+}
+
+# Says why adb has no phone. macOS knows what is plugged in also when adb does not.
+no_phone() {
+  local listed usb why
+  listed=$("$ADB" devices -l 9>&- | grep -v '^List of devices' | grep . || true)
+  if [ -n "$listed" ]; then
+    why="adb lists:
+$listed"
+  else
+    usb=$(ioreg -r -c IOUSBHostInterface -l -w0 9>&- 2>/dev/null || true)
+    case "$usb" in
+      *'"bInterfaceSubClass" = 66'*) why="One is plugged in and offers debugging, but adb lost it. Ask its owner to unplug it and plug it back in." ;;
+      *'"bInterfaceClass" = 6'$'\n'*) why="Something on USB shares files but offers no debugging. If it is the phone, ask its owner to turn on USB debugging, in Developer options." ;;
+      *) why="This Mac sees no phone that shares data over USB. Ask its owner to plug it in, with USB debugging on." ;;
+    esac
+  fi
+  die "need one phone on this Mac's USB that allows debugging. $why"
 }
 
 # For the commands that need the app on screen. Behind the lock screen a tap would go nowhere.
@@ -281,12 +322,17 @@ cmd_who() {
   if is_ours; then echo "running"; else echo "not running"; fi
 }
 
+claim_usage() {
+  local minutes=${1:-}
+  case "$minutes" in '' | *[!0-9]*) minutes=0 ;; esac
+  if [ $# -ne 2 ] || [ "$minutes" -lt 1 ] || [ "$minutes" -gt "$MAX_CLAIM_MINUTES" ] || [ -z "$2" ]; then
+    die "usage: emu claim [--wait] <minutes, 1 to $MAX_CLAIM_MINUTES> \"<reason>\"" 2
+  fi
+}
+
 cmd_claim() {
   local minutes=${1:-} reason=${2:-} want
-  case "$minutes" in '' | *[!0-9]*) minutes=0 ;; esac
-  if [ "$minutes" -lt 1 ] || [ "$minutes" -gt "$MAX_CLAIM_MINUTES" ] || [ -z "$reason" ]; then
-    die "usage: emu claim <minutes, 1 to $MAX_CLAIM_MINUTES> \"<reason>\"" 2
-  fi
+  claim_usage "$@"
   # The emulator can be claimed before it boots. A phone that is not there cannot be used.
   if [ "$TARGET" = phone ]; then device; else lock; guard; fi
   want=$(($(date +%s) + 10#$minutes * 60))  # Decimal, so 010 is ten and not octal.
@@ -297,9 +343,39 @@ cmd_claim() {
   echo "Claimed: $(lease_describe)"
 }
 
+# One try of `claim --wait`, which emu repeats while this exits 3. The id is the waiter's own.
+cmd_wait() {
+  local id=$1 ticket place
+  shift
+  claim_usage "$@"
+  mkdir -p "$QUEUE"
+  in_queue -mmin +60 -delete
+  ticket=$(in_queue -name "[0-9]*-$id" | sed -n 1p)
+  if [ -n "$ticket" ]; then
+    touch -c "$ticket"  # Never an empty one in place of one that just went: it would have no owner.
+  else
+    ticket="$QUEUE/$(date +%s)-$id"
+    printf '%s\n%s\n' "$OWNER" "$(printf '%s' "$2" | tr '\n' ' ')" > "$QUEUE/.$id"
+    mv "$QUEUE/.$id" "$ticket"
+  fi
+  # Looks before it takes the lock, so that waiters do not hold up the holder's own calls.
+  if lease_read && [ "$L_OWNER" != "$OWNER" ]; then
+    place=$(tickets | grep -nFx "$ticket" | cut -d: -f1 || true)
+    echo "Waiting for the $TARGET, number $place in line. Held by $(lease_describe)"
+    exit 3
+  fi
+  # A busy lock is one more reason to wait.
+  EMU_LOCK_WAIT=5 LOCK_EXIT=3
+  cmd_claim "$@"
+  rm -f "$ticket"
+}
+
+cmd_leave() { in_queue -name "*$1" -delete; }
+
 cmd_release() {
   lock
-  guard
+  # With no lease there is nothing to refuse, whoever is next in line.
+  ! lease_read || guard
   rm -f "$LEASE"
   echo "Released."
 }
@@ -319,6 +395,18 @@ cmd_install() {
   lease_read || { had=0; lease_write "$(($(date +%s) + AUTO_LEASE_SECONDS))" "installed a build"; }
   adb install -r -t "$UPLOAD" || status=$?
   [ "$status" -eq 0 ] || [ "$had" -eq 1 ] || rm -f "$LEASE"
+  return "$status"
+}
+
+# The file is in a folder of its own under its own name, so a push to a folder keeps the name.
+cmd_push() {
+  local status=0
+  UPLOAD="$BASE/$1"  # Global, as in cmd_install.
+  trap 'rm -rf "$UPLOAD"' EXIT
+  device
+  # An upload cut off halfway never reaches the trap.
+  find "$BASE" -maxdepth 1 -type d -name 'upload-*' -mmin +60 -exec rm -rf {} +
+  adb push "$UPLOAD/$2" "$3" || status=$?
   return "$status"
 }
 

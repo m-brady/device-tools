@@ -362,12 +362,16 @@ export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
 - **The lease:** `build` and `install` hold the emulator for 10 minutes, and `claim` for up to
   180. The holder is the git checkout or worktree that the call comes from. Another one gets
   exit 3 and the holder's name.
+- **The line:** `emu claim --wait <minutes> "<reason>"` waits while another holder has it, first
+  come first served, and exits 0 once it is yours. Run it as a background command, never a loop
+  of your own. While someone waits, a free emulator is kept for the first in line. It gives up
+  after 2 hours with exit 3.
 - **It stops itself** after 2 hours with no call and no lease. It uses about 3 GB of memory.
 - **A phone:** `emu --phone <command>` drives the one phone on this Mac's USB, with a lock and
   a lease of its own.
-- **Files:** `emu adb push` and `pull` use your own folder. When the emulator is on another Mac,
-  their paths are on that Mac: use `emu install` for an APK, and
-  `emu adb exec-out cat <file>` to read one.
+- **Files:** `emu push <file> <path>` copies a file to the device, wherever the emulator runs, and
+  `emu adb exec-out cat <file>` reads one back. `emu adb push` and `pull` use your own folder only
+  while the emulator is on this Mac; on another one, their paths are there.
 
 ### Settings for one Mac
 
